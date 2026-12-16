@@ -2,7 +2,6 @@ package historyserver
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"sync"
@@ -68,7 +67,7 @@ type processor interface {
 	IsDead(ctx context.Context, info utils.ClusterInfo) (bool, error)
 }
 
-// cacheEntry holds the snapshot as JSON bytes plus a weak reference to its decoded form.
+// cacheEntry holds the snapshot as compressed JSON bytes plus a weak reference to its decoded form.
 type cacheEntry struct {
 	encoded []byte
 	mu      sync.Mutex // one decode at a time per entry
@@ -130,8 +129,8 @@ func (s *SessionLoader) GetSnapshot(clusterSessionKey string) (*eventserver.Sess
 	if snap := entry.decoded.Value(); snap != nil {
 		return snap, true
 	}
-	snap := new(eventserver.SessionSnapshot)
-	if err := json.Unmarshal(entry.encoded, snap); err != nil {
+	snap, err := eventserver.DecodeSnapshot(entry.encoded)
+	if err != nil {
 		// A corrupt entry should be impossible since we encoded it ourselves.
 		// If it ever happens, report a miss so it can be re-processed.
 		logrus.Errorf("Dropping corrupt cache entry for session %q: %v", clusterSessionKey, err)
@@ -363,7 +362,7 @@ func (s *SessionLoader) putSnapshot(clusterSessionKey string, snap *eventserver.
 		measurement = measurements[0]
 	}
 	start := time.Now()
-	encoded, err := json.Marshal(snap)
+	encoded, err := eventserver.EncodeSnapshot(snap)
 	measurement.Phase("snapshot_encode", start)
 	measurement.SnapshotSize(len(encoded))
 	if err != nil {

@@ -154,3 +154,23 @@ func (r *countReader) Close() error {
 	}
 	return nil
 }
+
+func (r *reader) OpenContent(ctx context.Context, prefix, file string) (io.ReadCloser, error) {
+	start := time.Now()
+	defer r.load.Phase("fetch_read", start)
+	body, err := storage.OpenContent(ctx, r.StorageReader, prefix, file)
+	if err != nil {
+		return nil, err
+	}
+	r.load.mu.Lock()
+	r.load.objects++
+	r.load.mu.Unlock()
+	Objects.Inc()
+	return &countReader{Reader: body, load: r.load}, nil
+}
+
+func (r *reader) ListFilesContext(ctx context.Context, prefix, dir string) ([]string, error) {
+	start := time.Now()
+	defer r.load.Phase("list", start)
+	return storage.ListFilesContext(ctx, r.StorageReader, prefix, dir)
+}
