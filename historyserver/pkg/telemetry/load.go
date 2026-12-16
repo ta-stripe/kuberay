@@ -14,18 +14,19 @@ import (
 )
 
 var (
-	Duration  = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "historyserver_session_load_seconds", Help: "Session load latency.", Buckets: []float64{.1, 1, 5, 15, 30, 60, 120, 300, 600}}, []string{"outcome"})
-	Bytes     = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_bytes_read_total", Help: "Source event bytes read."})
-	Objects   = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_objects_read_total", Help: "Source objects opened."})
-	Events    = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "historyserver_events_processed_total", Help: "Events seen by type."}, []string{"type"})
-	Hits      = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_cache_hits_total", Help: "Session cache hits."})
-	Misses    = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_cache_misses_total", Help: "Session cache misses."})
-	Evictions = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_cache_evictions_total", Help: "Session cache removals, including expiry."})
-	InFlight  = prometheus.NewGauge(prometheus.GaugeOpts{Name: "historyserver_in_flight_loads", Help: "Session loads in progress."})
+	Duration           = prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "historyserver_session_load_seconds", Help: "Session load latency.", Buckets: []float64{.1, 1, 5, 15, 30, 60, 120, 300, 600}}, []string{"outcome"})
+	Bytes              = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_bytes_read_total", Help: "Source event bytes read."})
+	Objects            = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_objects_read_total", Help: "Source objects opened."})
+	Events             = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "historyserver_events_processed_total", Help: "Events seen by type."}, []string{"type"})
+	Hits               = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_cache_hits_total", Help: "Session cache hits."})
+	Misses             = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_cache_misses_total", Help: "Session cache misses."})
+	Evictions          = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_cache_evictions_total", Help: "Session cache removals, including expiry."})
+	SnapshotOperations = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "historyserver_snapshot_operations_total", Help: "Persisted snapshot reads and writes by result."}, []string{"operation", "result"})
+	InFlight           = prometheus.NewGauge(prometheus.GaugeOpts{Name: "historyserver_in_flight_loads", Help: "Session loads in progress."})
 )
 
 func init() {
-	prometheus.MustRegister(Duration, Bytes, Objects, Events, Hits, Misses, Evictions, InFlight)
+	prometheus.MustRegister(Duration, Bytes, Objects, Events, Hits, Misses, Evictions, InFlight, SnapshotOperations)
 }
 
 type contextKey struct{}
@@ -34,6 +35,8 @@ type contextKey struct{}
 type Load struct {
 	mu                            sync.Mutex
 	started                       time.Time
+	completed                     time.Time
+	snapshotRead, snapshotWrite   string
 	phases                        map[string]time.Duration
 	events                        map[string]int
 	unsupported                   map[string]int
@@ -41,7 +44,7 @@ type Load struct {
 }
 
 func New() *Load {
-	return &Load{started: time.Now(), phases: make(map[string]time.Duration), events: make(map[string]int), unsupported: make(map[string]int)}
+	return &Load{snapshotRead: "disabled", snapshotWrite: "disabled", started: time.Now(), phases: make(map[string]time.Duration), events: make(map[string]int), unsupported: make(map[string]int)}
 }
 
 func WithLoad(ctx context.Context, l *Load) context.Context {
@@ -91,9 +94,12 @@ func (l *Load) Finish(session, outcome string, hit bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	elapsed := time.Since(l.started)
+	if !l.completed.IsZero() {
+		elapsed = l.completed.Sub(l.started)
+	}
 	Duration.WithLabelValues(outcome).Observe(elapsed.Seconds())
-	fields := logrus.Fields{"session": session, "outcome": outcome, "duration_seconds": elapsed.Seconds(), "objects": l.objects, "bytes_read": l.bytes, "events_by_type": l.events, "unsupported_by_type": l.unsupported, "snapshot_bytes": l.snapshotBytes, "cache_hit": hit}
-	for _, phase := range []string{"list", "fetch_read", "decode_process", "snapshot_build", "snapshot_encode", "cache_store"} {
+	fields := logrus.Fields{"session": session, "outcome": outcome, "duration_seconds": elapsed.Seconds(), "objects": l.objects, "bytes_read": l.bytes, "events_by_type": l.events, "unsupported_by_type": l.unsupported, "snapshot_bytes": l.snapshotBytes, "cache_hit": hit, "snapshot_read": l.snapshotRead, "snapshot_write": l.snapshotWrite}
+	for _, phase := range []string{"list", "fetch_read", "decode_process", "snapshot_build", "snapshot_encode", "cache_store", "snapshot_read", "snapshot_write"} {
 		fields[phase+"_seconds"] = l.phases[phase].Seconds()
 	}
 	logrus.WithFields(fields).Info("Session load summary")
@@ -173,4 +179,22 @@ func (r *reader) ListFilesContext(ctx context.Context, prefix, dir string) ([]st
 	start := time.Now()
 	defer r.load.Phase("list", start)
 	return storage.ListFilesContext(ctx, r.StorageReader, prefix, dir)
+}
+
+// Complete freezes request-path latency before any asynchronous persistence.
+func (l *Load) Complete() { l.mu.Lock(); defer l.mu.Unlock(); l.completed = time.Now() }
+
+// SnapshotStore records a bounded result label and retains it for the summary.
+func (l *Load) SnapshotStore(operation, result string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if operation == "read" {
+		l.snapshotRead = result
+	} else {
+		l.snapshotWrite = result
+	}
+	SnapshotOperations.WithLabelValues(operation, result).Inc()
 }

@@ -91,6 +91,7 @@ type cacheEntry struct {
 // TTL expiry and triggers session processing on cache miss. Concurrent callers
 // for the same session are coalesced via singleflight.
 type SessionLoader struct {
+	snapshots *snapshotStore
 	processor processor
 	cache     *expirable.LRU[string, *cacheEntry]
 	maxBytes  int
@@ -238,7 +239,7 @@ func (s *SessionLoader) markFinal(clusterSessionKey string) {
 	entry.livenessMu.Unlock()
 }
 
-// Wait blocks until background reloads finish. Call at shutdown after
+// Wait blocks until background reloads and snapshot writes finish. Call at shutdown after
 // canceling serverCtx.
 func (s *SessionLoader) Wait() {
 	s.wg.Wait()
@@ -293,11 +294,18 @@ func (s *SessionLoader) load(ctx context.Context, info utils.ClusterInfo, force 
 // live is true when the cluster is still alive.
 func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInfo, clusterSessionKey string, force bool) (live bool, err error) {
 	measurement := telemetry.New()
+	loadDone := make(chan struct{})
+	asyncSummary := false
 	ctx = telemetry.WithLoad(ctx, measurement)
 	hit := false
 	telemetry.InFlight.Inc()
 	defer func() {
 		telemetry.InFlight.Dec()
+		measurement.Complete()
+		close(loadDone)
+		if asyncSummary {
+			return
+		}
 		outcome := "success"
 		if err != nil {
 			outcome = "failure"
@@ -311,6 +319,12 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 			hit = true
 			return false, nil
 		}
+	}
+
+	fingerprint, restored := s.restoreSnapshot(ctx, info, clusterSessionKey, measurement, force)
+	if restored {
+		hit = true
+		return false, nil
 	}
 
 	status, snap, err := s.processor.ProcessSession(ctx, info)
@@ -339,6 +353,11 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 		}
 		if err := s.putSnapshot(clusterSessionKey, snap, info, needsRevalidation, seenDead, measurement); err != nil {
 			return false, err
+		}
+		if fingerprint != "" {
+			if entry, ok := s.cache.Peek(clusterSessionKey); ok {
+				asyncSummary = s.persistSnapshot(clusterSessionKey, fingerprint, entry, measurement, loadDone)
+			}
 		}
 		return false, nil
 
@@ -370,6 +389,11 @@ func (s *SessionLoader) putSnapshot(clusterSessionKey string, snap *eventserver.
 		return fmt.Errorf("encode snapshot for session %q: %w", clusterSessionKey, err)
 	}
 
+	s.storeEncodedSnapshot(clusterSessionKey, snap, encoded, info, needsRevalidation, seenDead, measurement)
+	return nil
+}
+
+func (s *SessionLoader) storeEncodedSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, encoded []byte, info utils.ClusterInfo, needsRevalidation, seenDead bool, measurement *telemetry.Load) {
 	storeStart := time.Now()
 	defer measurement.Phase("cache_store", storeStart)
 	entry := &cacheEntry{
@@ -386,7 +410,6 @@ func (s *SessionLoader) putSnapshot(clusterSessionKey string, snap *eventserver.
 	defer s.mu.Unlock()
 	s.cache.Add(clusterSessionKey, entry)
 	s.evictToByteBudget()
-	return nil
 }
 
 // evictToByteBudget evicts LRU entries until the total cached bytes < maxBytes.

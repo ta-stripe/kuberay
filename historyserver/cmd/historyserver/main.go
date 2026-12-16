@@ -17,6 +17,7 @@ import (
 	"github.com/ray-project/kuberay/historyserver/pkg/collector"
 	"github.com/ray-project/kuberay/historyserver/pkg/collector/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/historyserver"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage"
 )
 
 func main() {
@@ -51,6 +52,7 @@ func main() {
 	loadWorkers := flag.Int("session-load-workers", 2*runtime.GOMAXPROCS(0), "Maximum concurrent event object streams and listing requests.")
 	parseWorkers := flag.Int("session-parse-workers", runtime.GOMAXPROCS(0), "Maximum concurrent event decodes.")
 	writeTimeout := flag.Duration("http-write-timeout", 35*time.Second, "HTTP response write timeout; zero disables the deadline.")
+	snapshotDirectory := flag.String("session-snapshot-dir", "", "Persist compressed snapshots in this directory (requires S3 source listing metadata); empty disables persistence.")
 	enablePprof := flag.Bool("enable-pprof", false, "Expose profiling endpoints on the HTTP server.")
 	flag.Parse()
 	if *loadWorkers <= 0 || *parseWorkers <= 0 {
@@ -143,6 +145,13 @@ func main() {
 	processor.LoadWorkers = *loadWorkers
 	processor.ParseWorkers = *parseWorkers
 	sessionLoader := historyserver.NewSessionLoader(serverCtx, processor, sessionProcessTimeout, sessionCacheSize, sessionCacheMaxBytes, sessionCacheTTL)
+	if *snapshotDirectory != "" {
+		if _, ok := reader.(storage.SourceFingerprinter); !ok {
+			logrus.Warn("Snapshot persistence disabled: storage backend does not provide source fingerprints")
+		} else {
+			sessionLoader.SetSnapshotDirectory(*snapshotDirectory)
+		}
+	}
 
 	// ServerHandler.Run consumes a stop chan; bridge serverCtx into it.
 	var wg sync.WaitGroup

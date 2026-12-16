@@ -313,3 +313,38 @@ reports MiB/s, ns/event, allocations, and sampled peak heap. The legacy comparis
 uses whole-file reads, map decoding, deep-copy snapshots, and uncompressed cache
 encoding. Filesystem results do not measure object-store network performance or
 prove the memory requirements of a larger session.
+
+## Persisted session snapshots
+
+Set `--session-snapshot-dir=/var/lib/historyserver/snapshots` to enable local
+snapshot persistence. Mount a persistent volume there to reuse snapshots after a
+pod restart. The default is empty, which disables persistence. The source backend
+must implement `storage.SourceFingerprinter`; S3 is currently supported. Other
+source backends keep serving normally and log a warning if persistence is requested.
+Snapshot files are stored locally; this feature does not write to the source bucket.
+
+A load checks the memory cache, then fingerprints the complete S3 session listing
+and checks the corresponding persisted snapshot, then processes raw events on a
+miss. The fingerprint includes the bucket and source prefix plus sorted object
+keys, sizes, ETags, and last-modified timestamps. A changed listing selects a new
+snapshot key. The file header also validates session identity, schema version, and
+fingerprint before decoding. Snapshot state taken from a running cluster retains
+its liveness revalidation state after restart. Forced reloads always read raw events.
+
+Successful loads write their compressed cache entry in the background, using a
+temporary file and atomic rename. One writer is allowed per server; additional
+writes are skipped while it is busy. Read, validation, and write failures retain
+the source-loading path and the memory cache. The writer can retain one encoded
+entry outside the memory cache's byte budget. `SessionLoader.Wait` drains writes
+at shutdown.
+
+`historyserver_snapshot_operations_total{operation,result}` counts read hits,
+misses, invalidations, errors, and bypasses, and write successes, errors, and busy
+skips. The load summary includes snapshot read/write results and durations. A
+summary with an asynchronous write is emitted when the write finishes; its total
+load duration is frozen when the request's load work completes.
+
+Keep snapshot files private: they contain the same session data as the memory
+cache. Files are created with owner-only access. Different fingerprints and schema
+versions use separate files; operators manage retention in the configured volume.
+Increment `snapshotSchemaVersion` when snapshot interpretation changes incompatibly.

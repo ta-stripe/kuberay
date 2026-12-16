@@ -3,6 +3,7 @@ package eventserver
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -125,6 +126,14 @@ func writeMap[T any](w io.Writer, values map[string]T) error {
 // DecodeSnapshot interns repeated strings while decoding tasks, rather than
 // temporarily allocating all repeated runtime environments for a cached session.
 func DecodeSnapshot(encoded []byte) (*SessionSnapshot, error) {
+	return DecodeSnapshotContext(context.Background(), encoded)
+}
+
+// DecodeSnapshotContext decodes a persisted snapshot with the session's budget.
+func DecodeSnapshotContext(ctx context.Context, encoded []byte) (*SessionSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	zipped, err := gzip.NewReader(bytes.NewReader(encoded))
 	if err != nil {
 		return nil, err
@@ -141,6 +150,9 @@ func DecodeSnapshot(encoded []byte) (*SessionSnapshot, error) {
 	snap := new(SessionSnapshot)
 	interner := &EventHandler{interned: make(map[string]string)}
 	for decoder.More() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		token, err := decoder.Token()
 		if err != nil {
 			return nil, err
@@ -161,6 +173,9 @@ func DecodeSnapshot(encoded []byte) (*SessionSnapshot, error) {
 			}
 			snap.Tasks = []types.Task{}
 			for decoder.More() {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				var task types.Task
 				if err := decoder.Decode(&task); err != nil {
 					return nil, err
