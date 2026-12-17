@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/ray-project/kuberay/historyserver/pkg/compression"
 	"github.com/ray-project/kuberay/historyserver/pkg/eventserver/types"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage/clusterlogs"
@@ -26,6 +24,11 @@ import (
 type EventHandler struct {
 	reader storage.StorageReader
 	load   *telemetry.Load
+	// LoadWorkers bounds streams and listing requests; zero uses DefaultLoadWorkers.
+	LoadWorkers int
+	// ParseWorkers bounds JSON decodes; zero uses GOMAXPROCS.
+	ParseWorkers int
+	interned     map[string]string
 
 	ClusterTaskMap     *types.ClusterTaskMap
 	ClusterActorMap    *types.ClusterActorMap
@@ -148,17 +151,19 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 		if !ok {
 			return fmt.Errorf("event does not have 'actorDefinitionEvent'")
 		}
-		jsonActorDefinition, err := json.Marshal(actorDef)
-		if err != nil {
-			return err
-		}
-
 		var currActor types.Actor
-		if err := json.Unmarshal(jsonActorDefinition, &currActor); err != nil {
+		if err := decodeValue(actorDef, &currActor); err != nil {
 			return err
 		}
 
 		normalizeActorIDsToHex(&currActor)
+		if h.interned != nil {
+			currActor.JobID = h.intern(currActor.JobID)
+			currActor.SerializedRuntimeEnv = h.intern(currActor.SerializedRuntimeEnv)
+			currActor.Name = h.intern(currActor.Name)
+			currActor.ActorClass = h.intern(currActor.ActorClass)
+			currActor.PlacementGroupID = h.intern(currActor.PlacementGroupID)
+		}
 
 		// Use CreateOrMergeActor pattern (same as Task)
 		actorMap := h.ClusterActorMap.GetOrCreateActorMap(clusterSessionKey)
@@ -189,61 +194,24 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 			}
 		})
 	case types.ACTOR_LIFECYCLE_EVENT:
-		lifecycleEvent, ok := eventMap["actorLifecycleEvent"].(map[string]any)
-		if !ok {
-			return fmt.Errorf("invalid actorLifecycleEvent format")
+		var lifecycle actorLifecycle
+		if err := decodeValue(eventMap["actorLifecycleEvent"], &lifecycle); err != nil {
+			return err
 		}
-
-		actorId, _ := lifecycleEvent["actorId"].(string)
-		actorId = normalizeIDToHex(actorId)
-		transitions, _ := lifecycleEvent["stateTransitions"].([]any)
-
-		if len(transitions) == 0 || actorId == "" {
+		actorId := normalizeIDToHex(lifecycle.ActorID)
+		if actorId == "" || len(lifecycle.StateTransitions) == 0 {
 			return nil
 		}
-
-		// Parse state transitions into ActorStateEvent slice
-		var stateEvents []types.ActorStateEvent
-		for _, transition := range transitions {
-			tr, ok := transition.(map[string]any)
-			if !ok {
-				continue
-			}
-			state, _ := tr["state"].(string)
-			timestampStr, _ := tr["timestamp"].(string)
-			nodeId, _ := tr["nodeId"].(string)
-			workerId, _ := tr["workerId"].(string)
-			reprName, _ := tr["reprName"].(string)
-
-			// Convert IDs from base64 to hex
-			nodeId = normalizeIDToHex(nodeId)
-			workerId = normalizeIDToHex(workerId)
-
-			var timestamp time.Time
-			if timestampStr != "" {
-				timestamp, _ = time.Parse(time.RFC3339Nano, timestampStr)
-			}
-
-			// DeathCause is a complex object, store as JSON string
+		stateEvents := make([]types.ActorStateEvent, 0, len(lifecycle.StateTransitions))
+		for _, tr := range lifecycle.StateTransitions {
+			timestamp, _ := time.Parse(time.RFC3339Nano, tr.Timestamp)
 			var deathCause string
-			if dc, ok := tr["deathCause"]; ok {
-				if dcBytes, err := json.Marshal(dc); err == nil {
-					deathCause = string(dcBytes)
+			if tr.DeathCause != nil {
+				if data, err := json.Marshal(tr.DeathCause); err == nil {
+					deathCause = string(data)
 				}
 			}
-
-			stateEvents = append(stateEvents, types.ActorStateEvent{
-				State:      types.StateType(state),
-				Timestamp:  timestamp,
-				NodeID:     nodeId,
-				WorkerID:   workerId,
-				ReprName:   reprName,
-				DeathCause: deathCause,
-			})
-		}
-
-		if len(stateEvents) == 0 {
-			return nil
+			stateEvents = append(stateEvents, types.ActorStateEvent{State: types.StateType(tr.State), Timestamp: timestamp, NodeID: normalizeIDToHex(tr.NodeID), WorkerID: normalizeIDToHex(tr.WorkerID), ReprName: tr.ReprName, DeathCause: deathCause})
 		}
 
 		actorMap := h.ClusterActorMap.GetOrCreateActorMap(clusterSessionKey)
@@ -354,15 +322,11 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 			return fmt.Errorf("event does not have 'driverJobDefinitionEvent'")
 		}
 
-		jsonDriverJobDefinition, err := json.Marshal(jobDef)
-		if err != nil {
-			return err
-		}
-
 		var currJob types.Job
-		if err := json.Unmarshal(jsonDriverJobDefinition, &currJob); err != nil {
+		if err := decodeValue(jobDef, &currJob); err != nil {
 			return err
 		}
+		var err error
 
 		// Convert JobID from base64 to hex
 		currJob.JobID, err = utils.ConvertBase64ToHex(currJob.JobID)
@@ -414,53 +378,18 @@ func (h *EventHandler) storeEvent(clusterSessionKey string, eventMap map[string]
 		})
 	case types.DRIVER_JOB_LIFECYCLE_EVENT:
 		// NOTE: When event comes in, JobID will be in base64, processing will convert it to Hex
-		jobLifecycleEvent, ok := eventMap["driverJobLifecycleEvent"].(map[string]any)
-		if !ok {
-			return fmt.Errorf("invalid driverJobLifecycleEvent format")
+		var lifecycle jobLifecycle
+		if err := decodeValue(eventMap["driverJobLifecycleEvent"], &lifecycle); err != nil {
+			return err
 		}
-
-		// Get JobID and also convert JobID to hex from base64
-		// Will leave it as it if it's empty or somehow not a string
-		jobId, ok := jobLifecycleEvent["jobId"].(string)
-		if !ok {
-			logrus.Errorf("jobID is missing or is not a string, leaving it as is")
-		} else {
-			jobId, _ = utils.ConvertBase64ToHex(jobId)
-		}
-		stateTransitionUnstructed, _ := jobLifecycleEvent["stateTransitions"].([]any)
-
-		if len(stateTransitionUnstructed) == 0 || jobId == "" {
+		jobId, _ := utils.ConvertBase64ToHex(lifecycle.JobID)
+		if jobId == "" || len(lifecycle.StateTransitions) == 0 {
 			return nil
 		}
-
-		// TODO(chiayi): Will need to convert status timeline once it is added as well
-		// Following fields are related to status transition:
-		//  - status
-		//  - message
-		//  - errorType
-		//  - driverExitCode
-		var stateTransitions []types.JobStateTransition
-		for _, transition := range stateTransitionUnstructed {
-			tr, ok := transition.(map[string]any)
-			if !ok {
-				continue
-			}
-			state, _ := tr["state"].(string)
-			timestampStr, _ := tr["timestamp"].(string)
-
-			var timestamp time.Time
-			if timestampStr != "" {
-				timestamp, _ = time.Parse(time.RFC3339Nano, timestampStr)
-			}
-
-			stateTransitions = append(stateTransitions, types.JobStateTransition{
-				State:     types.JobState(state),
-				Timestamp: timestamp,
-			})
-		}
-
-		if len(stateTransitions) == 0 {
-			return nil
+		stateTransitions := make([]types.JobStateTransition, 0, len(lifecycle.StateTransitions))
+		for _, tr := range lifecycle.StateTransitions {
+			timestamp, _ := time.Parse(time.RFC3339Nano, tr.Timestamp)
+			stateTransitions = append(stateTransitions, types.JobStateTransition{State: types.JobState(tr.State), Timestamp: timestamp})
 		}
 
 		jobMap := h.ClusterJobMap.GetOrCreateJobMap(clusterSessionKey)
@@ -529,60 +458,6 @@ func (h *EventHandler) getClusterLogPathPrefix(clusterInfo utils.ClusterInfo) st
 	return clusterlogs.Prefix("", clusterInfo)
 }
 
-// getAllJobEventFiles get all the job event files for the given cluster.
-func (h *EventHandler) getAllJobEventFiles(clusterInfo utils.ClusterInfo) []string {
-	var allJobFiles []string
-	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
-
-	// Check candidate prefixes under each node (<sessionName>/<nodeName>/job_events/)
-	var candidatePrefixes []string
-	for _, nodeName := range clusterlogs.ListSessionNodeDirs(h.reader, clusterLogPathPrefix, clusterInfo.SessionName) {
-		candidatePrefixes = append(candidatePrefixes, clusterlogs.RelJobEventsDir(clusterInfo.SessionName, nodeName, "")+"/")
-	}
-
-	for _, jobEventDirPrefix := range candidatePrefixes {
-		jobDirList := h.reader.ListFiles(clusterLogPathPrefix, jobEventDirPrefix)
-		for _, jobDir := range jobDirList {
-			if !strings.HasSuffix(jobDir, "/") {
-				continue
-			}
-			jobDirPath := jobEventDirPrefix + jobDir
-			jobFiles := h.reader.ListFiles(clusterLogPathPrefix, jobDirPath)
-			for _, jobFile := range jobFiles {
-				if isValidEventFile(jobFile) {
-					allJobFiles = append(allJobFiles, jobDirPath+jobFile)
-				}
-			}
-		}
-	}
-	return allJobFiles
-}
-
-// getAllNodeEventFiles retrieves all node event files for the given cluster
-func (h *EventHandler) getAllNodeEventFiles(clusterInfo utils.ClusterInfo) []string {
-	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
-
-	// Check candidate prefixes under each node (<sessionName>/<nodeName>/node_events/)
-	var candidatePrefixes []string
-	for _, nodeName := range clusterlogs.ListSessionNodeDirs(h.reader, clusterLogPathPrefix, clusterInfo.SessionName) {
-		candidatePrefixes = append(candidatePrefixes, clusterlogs.RelNodeEventsDir(clusterInfo.SessionName, nodeName)+"/")
-	}
-
-	var nodeEventFiles []string
-	for _, nodeEventDirPrefix := range candidatePrefixes {
-		nodeEventFileNames := h.reader.ListFiles(clusterLogPathPrefix, nodeEventDirPrefix)
-		for _, fileName := range nodeEventFileNames {
-			if isValidEventFile(fileName) {
-				fullPath := nodeEventDirPrefix + fileName
-				nodeEventFiles = append(nodeEventFiles, fullPath)
-			}
-		}
-	}
-	return nodeEventFiles
-}
-
-// GetTasks returns a slice of thread-safe deep copies of all task attempts for a given cluster session.
-// Deep copy ensures the returned data is safe to use after the lock is released.
 func (h *EventHandler) getTasks(clusterSessionKey string) []types.Task {
 	h.ClusterTaskMap.RLock()
 	defer h.ClusterTaskMap.RUnlock()
@@ -666,19 +541,21 @@ func (h *EventHandler) handleTaskDefinitionEvent(eventMap map[string]any, cluste
 		return fmt.Errorf("event does not have '%s' field", taskDefField)
 	}
 
-	jsonTaskDefinition, err := json.Marshal(taskDef)
-	if err != nil {
-		return fmt.Errorf("failed to marshal %s event: %w", taskDefField, err)
-	}
-
 	var currTask types.Task
-	if err := json.Unmarshal(jsonTaskDefinition, &currTask); err != nil {
-		return fmt.Errorf("failed to unmarshal %s event: %w", taskDefField, err)
+	if err := decodeValue(taskDef, &currTask); err != nil {
+		return err
 	}
+	return h.mergeTaskDefinition(currTask, clusterSessionKey, isActorTask)
+}
+
+func (h *EventHandler) mergeTaskDefinition(currTask types.Task, clusterSessionKey string, isActorTask bool) error {
 	if currTask.TaskID == "" {
 		return fmt.Errorf("task ID is empty")
 	}
 	normalizeTaskIDsToHex(&currTask)
+	if h.interned != nil {
+		h.internTask(&currTask)
+	}
 
 	// Manually set the task type for an actor task.
 	if isActorTask {
@@ -788,19 +665,21 @@ func (h *EventHandler) handleTaskLifecycleEvent(eventMap map[string]any, cluster
 		return fmt.Errorf("event does not have 'taskLifecycleEvent' field")
 	}
 
-	jsonTaskLifecycle, err := json.Marshal(taskLifecycle)
-	if err != nil {
-		return fmt.Errorf("failed to marshal task lifecycle event: %w", err)
-	}
-
 	var currTask types.Task
-	if err := json.Unmarshal(jsonTaskLifecycle, &currTask); err != nil {
-		return fmt.Errorf("failed to unmarshal task lifecycle event: %w", err)
+	if err := decodeValue(taskLifecycle, &currTask); err != nil {
+		return err
 	}
+	return h.mergeTaskLifecycle(currTask, clusterSessionKey)
+}
+
+func (h *EventHandler) mergeTaskLifecycle(currTask types.Task, clusterSessionKey string) error {
 	if currTask.TaskID == "" {
 		return fmt.Errorf("task ID is empty")
 	}
 	normalizeTaskIDsToHex(&currTask)
+	if h.interned != nil {
+		h.internTask(&currTask)
+	}
 
 	if len(currTask.StateTransitions) == 0 && currTask.TaskLogInfo == nil {
 		return fmt.Errorf("TASK_LIFECYCLE_EVENT must have at least one state transition or task log info")
@@ -887,15 +766,11 @@ func (h *EventHandler) handleNodeDefinitionEvent(eventMap map[string]any, cluste
 		return fmt.Errorf("event does not have 'nodeDefinitionEvent' field")
 	}
 
-	jsonNodeDefinition, err := json.Marshal(nodeDef)
-	if err != nil {
-		return fmt.Errorf("failed to marshal node definition event: %w", err)
-	}
-
 	var currNode types.Node
-	if err := json.Unmarshal(jsonNodeDefinition, &currNode); err != nil {
-		return fmt.Errorf("failed to unmarshal node definition event: %w", err)
+	if err := decodeValue(nodeDef, &currNode); err != nil {
+		return err
 	}
+	var err error
 	if currNode.NodeID == "" {
 		return fmt.Errorf("node ID is empty")
 	}
@@ -926,15 +801,11 @@ func (h *EventHandler) handleNodeLifecycleEvent(eventMap map[string]any, cluster
 		return fmt.Errorf("event does not have 'nodeLifecycleEvent' field")
 	}
 
-	jsonNodeLifecycle, err := json.Marshal(nodeLifecycle)
-	if err != nil {
-		return fmt.Errorf("failed to marshal node lifecycle event: %w", err)
-	}
-
 	var currNode types.Node
-	if err := json.Unmarshal(jsonNodeLifecycle, &currNode); err != nil {
-		return fmt.Errorf("failed to unmarshal node lifecycle event: %w", err)
+	if err := decodeValue(nodeLifecycle, &currNode); err != nil {
+		return err
 	}
+	var err error
 	if currNode.NodeID == "" {
 		return fmt.Errorf("node ID is empty")
 	}
@@ -967,16 +838,11 @@ func (h *EventHandler) handleTaskProfileEvent(eventMap map[string]any, clusterSe
 	if !ok {
 		return fmt.Errorf("event does not have 'taskProfileEvents'")
 	}
-	jsonBytes, err := json.Marshal(taskProfileEvent)
-	if err != nil {
-		return err
-	}
-
 	var profileData types.TaskProfileEvents
-	if err := json.Unmarshal(jsonBytes, &profileData); err != nil {
-		logrus.Errorf("Failed to unmarshal TASK_PROFILE_EVENT: %v", err)
+	if err := decodeValue(taskProfileEvent, &profileData); err != nil {
 		return err
 	}
+	var err error
 
 	if profileData.TaskID == "" || len(profileData.ProfileEvents.Events) == 0 {
 		logrus.Debugf("TASK_PROFILE_EVENT has no taskId or events, skipping")
@@ -1142,85 +1008,28 @@ func (h *EventHandler) getNodeMap(clusterSessionID string) map[string]types.Node
 // ProcessSingleSession reads all event files for a single session synchronously
 // and populates the handler's in-memory maps.
 //
-// TODO(jiangjiawei1103): Empty event file list vs ListFiles outage is ambiguous without
-// StorageReader interface surfacing errors.
+// Backends implementing storage.ContextReader surface listing errors and honor
+// cancellation. Legacy backends retain their original listing contract.
 func (h *EventHandler) ProcessSingleSession(ctx context.Context, clusterInfo utils.ClusterInfo) error {
 	h.load = telemetry.FromContext(ctx)
-	clusterLogPathPrefix := h.getClusterLogPathPrefix(clusterInfo)
-	clusterSessionKey := utils.BuildClusterSessionKey(clusterInfo.Name, clusterInfo.Namespace, clusterInfo.SessionName)
-
-	// ClusterLogEventMap backs only the /events endpoint, so log event read failures must not
-	// block marking the session as loaded and force subsequent Ray event re-processing.
-	logEventReader := NewLogEventReader(h.reader)
-	if err := logEventReader.ReadLogEvents(clusterInfo, clusterSessionKey, h.ClusterLogEventMap); err != nil {
-		logrus.Errorf("Incomplete Log Events read for %s: %v. /events endpoint may serve partial data.",
-			clusterSessionKey, err)
+	base := h.reader
+	defer func() { h.reader = base }()
+	reader := storage.BindContext(ctx, base)
+	h.reader = reader
+	key := utils.BuildClusterSessionKey(clusterInfo.Name, clusterInfo.Namespace, clusterInfo.SessionName)
+	if err := NewLogEventReader(reader).ReadLogEvents(clusterInfo, key, h.ClusterLogEventMap); err != nil {
+		logrus.Errorf("Incomplete Log Events read for %s: %v. /events endpoint may serve partial data.", key, err)
 	}
-
-	eventFileList := append(h.getAllJobEventFiles(clusterInfo), h.getAllNodeEventFiles(clusterInfo)...)
-	logrus.Debugf("current eventFileList for cluster %s is: %v", clusterInfo.Name, eventFileList)
-
-	rayEventsTotal := len(eventFileList)
-	rayEventsRead := 0
-	for _, eventFile := range eventFileList {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		logrus.Debugf("Reading event file: %s", eventFile)
-
-		var eventioReader io.Reader
-		if strings.HasSuffix(eventFile, ".gz") {
-			rc, err := compression.ReadCompressedContent(h.reader, clusterLogPathPrefix, eventFile)
-			if err != nil {
-				logrus.Errorf("Failed to decompress event file %s: %v", eventFile, err)
-				continue
-			}
-			eventioReader = rc
-		} else {
-			eventioReader = h.reader.GetContent(clusterLogPathPrefix, eventFile)
-		}
-
-		if eventioReader == nil {
-			logrus.Errorf("Failed to get content for event file: %s, skipping", eventFile)
-			continue
-		}
-
-		eventbytes, err := io.ReadAll(eventioReader)
-		if closer, ok := eventioReader.(io.Closer); ok {
-			closer.Close()
-		}
-
-		if err != nil {
-			logrus.Errorf("Failed to read events for file %s: %v", eventFile, err)
-			continue
-		}
-		rayEventsRead++
-
-		// DecodeEventFileBytes and storeEvent failures are treated as corrupt-data errors:
-		// retrying won't fix bad bytes, accepting partial loss.
-		decodeStart := time.Now()
-		eventList, err := DecodeEventFileBytes(eventFile, eventbytes)
-		if err != nil {
-			logrus.Errorf("Failed to decode events for file %s: %v", eventFile, err)
-			h.load.Phase("decode_process", decodeStart)
-			continue
-		}
-
-		for _, event := range eventList {
-			if event == nil {
-				continue
-			}
-			if err := h.storeEvent(clusterSessionKey, event); err != nil {
-				logrus.Errorf("Failed to store events for file %s: %v", eventFile, err)
-				continue
-			}
-		}
-		h.load.Phase("decode_process", decodeStart)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	if rayEventsTotal > 0 && rayEventsRead == 0 {
-		return fmt.Errorf("read 0 of %d event files for %s: likely transient storage outage",
-			rayEventsTotal, clusterSessionKey)
+	h.reader = storage.BindContext(ctx, base)
+	files, err := h.listEventFiles(ctx, clusterInfo)
+	if err != nil {
+		return err
 	}
-	return nil
+	if err := h.processEventFiles(ctx, h.getClusterLogPathPrefix(clusterInfo), key, files); err != nil {
+		return err
+	}
+	return ctx.Err()
 }

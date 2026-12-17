@@ -18,7 +18,9 @@ import (
 )
 
 type ServerHandler struct {
-	EnablePprof  bool
+	EnablePprof bool
+	// WriteTimeout bounds HTTP responses; zero disables the write deadline.
+	WriteTimeout time.Duration
 	maxClusters  int
 	rootDir      string
 	dashboardDir string
@@ -44,6 +46,7 @@ func NewServerHandler(
 	enableLiveClusters bool,
 ) (*ServerHandler, error) {
 	handler := &ServerHandler{
+		WriteTimeout:  35 * time.Second,
 		reader:        reader,
 		clientManager: clientManager,
 		sessionLoader: sessionLoader,
@@ -95,7 +98,7 @@ func (s *ServerHandler) Run(stop <-chan struct{}) error {
 		Handler:      mux,
 		Addr:         port,             // Listen address
 		ReadTimeout:  5 * time.Second,  // Read timeout
-		WriteTimeout: 35 * time.Second, // Write response timeout (must be >= httpClient.Timeout for proxy requests)
+		WriteTimeout: s.WriteTimeout,   // Write response timeout (must be >= httpClient.Timeout for proxy requests)
 		IdleTimeout:  60 * time.Second, // Idle timeout
 	}
 	go func() {

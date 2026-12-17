@@ -169,7 +169,11 @@ func ReadLogFile(reader storage.StorageReader, prefix, logPath string) io.Reader
 			logrus.Warnf("Failed to get chunk %s/%s, returning truncated log", chunkDir, name)
 			break
 		}
-		if _, err := joined.ReadFrom(chunk); err != nil {
+		_, readErr := joined.ReadFrom(chunk)
+		if closer, ok := chunk.(io.Closer); ok {
+			_ = closer.Close()
+		}
+		if err := readErr; err != nil {
 			logrus.Warnf("Failed to read chunk %s/%s: %v, returning truncated log", chunkDir, name, err)
 			break
 		}
