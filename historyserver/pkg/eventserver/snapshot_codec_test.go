@@ -1,6 +1,7 @@
 package eventserver
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -30,4 +31,11 @@ func TestSnapshotCodecRoundTrip(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestSnapshotEncodeCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := EncodeSnapshotContext(ctx, &SessionSnapshot{SessionKey: "example"})
+	require.ErrorIs(t, err, context.Canceled)
 }

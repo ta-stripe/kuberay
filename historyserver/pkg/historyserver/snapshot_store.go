@@ -108,6 +108,9 @@ func (s *snapshotStore) write(ctx context.Context, header snapshotHeader, encode
 	if err := file.Close(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return os.Rename(file.Name(), s.filename(header.Identity, header.Fingerprint))
 }
 
@@ -164,31 +167,61 @@ func (s *SessionLoader) restoreSnapshot(ctx context.Context, info utils.ClusterI
 	return fingerprint, true
 }
 
-// persistSnapshot retains at most one entry outside the cache. Busy writers are
-// skipped, so a burst of completed loads cannot create an unbounded write queue.
-func (s *SessionLoader) persistSnapshot(key, fingerprint string, entry *cacheEntry, measurement *telemetry.Load, loadDone <-chan struct{}) bool {
+// encodeSnapshot owns the sole pipeline slot until encoding and persistence finish.
+// Eviction can drop the cache entry, but cannot invalidate this immutable snapshot.
+func (s *SessionLoader) encodeSnapshot(key, fingerprint string, entry *cacheEntry, snap *eventserver.SessionSnapshot, measurement *telemetry.Load, loadDone <-chan struct{}) {
+	defer func() {
+		<-loadDone
+		measurement.Finish(key, "success", false)
+	}()
+	ctx, cancel := context.WithTimeout(s.serverCtx, s.processTimeout)
+	defer cancel()
+	start := time.Now()
+	encoded, err := s.encode(ctx, snap)
+	measurement.Phase("snapshot_encode_background", start)
+	if err != nil {
+		telemetry.SnapshotEncodes.WithLabelValues("error").Inc()
+		logrus.WithError(err).WithField("session", key).Warn("Cannot encode snapshot; keeping decoded cache entry")
+		return
+	}
+	telemetry.SnapshotEncodes.WithLabelValues("success").Inc()
+	measurement.SnapshotSize(len(encoded))
+
+	s.mu.Lock()
+	entry.mu.Lock()
+	entry.encodedSize = len(encoded)
+	if s.maxBytes <= 0 || len(encoded) <= s.maxBytes {
+		entry.encoded = encoded
+		entry.resident = nil
+		entry.bytes = len(encoded)
+	} else {
+		// Keep serving decoded state; retaining oversized compressed bytes would
+		// exceed the cache cap, while eviction could race the initial response.
+		logrus.WithField("session", key).Warn("Snapshot exceeds compressed cache budget; retaining decoded state")
+	}
+	entry.mu.Unlock()
+	s.mu.Unlock()
+
+	if fingerprint == "" {
+		return
+	}
 	select {
 	case s.snapshots.slots <- struct{}{}:
+		defer func() { <-s.snapshots.slots }()
 	default:
 		measurement.SnapshotStore("write", "busy")
-		return false
+		return
 	}
 	entry.livenessMu.Lock()
 	header := snapshotHeader{Version: snapshotSchemaVersion, Identity: key, Fingerprint: fingerprint, NeedsRevalidation: entry.needsRevalidation, SeenDead: entry.seenDead}
 	entry.livenessMu.Unlock()
-	s.wg.Go(func() {
-		defer func() { <-s.snapshots.slots }()
-		start := time.Now()
-		err := s.snapshots.write(s.serverCtx, header, entry.encoded)
-		measurement.Phase("snapshot_write", start)
-		result := "success"
-		if err != nil {
-			result = "error"
-			logrus.WithError(err).WithField("session", key).Warn("Cannot persist snapshot")
-		}
-		measurement.SnapshotStore("write", result)
-		<-loadDone
-		measurement.Finish(key, "success", false)
-	})
-	return true
+	start = time.Now()
+	err = s.snapshots.write(ctx, header, encoded)
+	measurement.Phase("snapshot_write", start)
+	result := "success"
+	if err != nil {
+		result = "error"
+		logrus.WithError(err).WithField("session", key).Warn("Cannot persist snapshot")
+	}
+	measurement.SnapshotStore("write", result)
 }

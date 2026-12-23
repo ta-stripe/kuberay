@@ -17,12 +17,20 @@ import (
 // EncodeSnapshot streams JSON into a compressed cache entry. Encoding each task
 // independently avoids encoding/json's full-snapshot scratch buffer and copy.
 func EncodeSnapshot(snap *SessionSnapshot) ([]byte, error) {
+	return EncodeSnapshotContext(context.Background(), snap)
+}
+
+// EncodeSnapshotContext stops encoding when the background operation is canceled.
+func EncodeSnapshotContext(ctx context.Context, snap *SessionSnapshot) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var output bytes.Buffer
 	zipped, err := gzip.NewWriterLevel(&output, gzip.BestSpeed)
 	if err != nil {
 		return nil, err
 	}
-	if err := writeSnapshot(zipped, snap); err != nil {
+	if err := writeSnapshot(snapshotContextWriter{ctx: ctx, Writer: zipped}, snap); err != nil {
 		_ = zipped.Close()
 		return nil, err
 	}
@@ -30,6 +38,18 @@ func EncodeSnapshot(snap *SessionSnapshot) ([]byte, error) {
 		return nil, err
 	}
 	return output.Bytes(), nil
+}
+
+type snapshotContextWriter struct {
+	io.Writer
+	ctx context.Context
+}
+
+func (w snapshotContextWriter) Write(data []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.Writer.Write(data)
 }
 
 func writeSnapshot(w io.Writer, snap *SessionSnapshot) error {

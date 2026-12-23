@@ -114,6 +114,15 @@ func newTestLoader(t *testing.T, p processor, cfg loaderTestConfig) *SessionLoad
 	return NewSessionLoader(context.Background(), p, DefaultSessionProcessTimeout, cacheSize, cfg.maxBytes, cfg.cacheTTL)
 }
 
+func (s *SessionLoader) putSnapshot(key string, snap *eventserver.SessionSnapshot, _ utils.ClusterInfo, _, _ bool) error {
+	encoded, err := eventserver.EncodeSnapshot(snap)
+	if err != nil {
+		return err
+	}
+	s.storeEncodedSnapshot(key, snap, encoded, utils.ClusterInfo{}, false, false, nil)
+	return nil
+}
+
 func testClusterInfo() utils.ClusterInfo {
 	return utils.ClusterInfo{
 		Name:        "raycluster-test",
@@ -547,17 +556,18 @@ func TestCache_ByteBudgetEviction(t *testing.T) {
 	}
 }
 
-// TestCache_ByteBudgetKeepsOversizedSoleEntry verifies a single snapshot larger
-// than the whole budget is kept.
-func TestCache_ByteBudgetKeepsOversizedSoleEntry(t *testing.T) {
+// TestCache_ByteBudgetKeepsOversizedDecodedEntry verifies an oversized snapshot
+// remains servable without retaining compressed bytes beyond the cap.
+func TestCache_ByteBudgetKeepsOversizedDecodedEntry(t *testing.T) {
 	key := testClusterSessionKey()
 	sl := newTestLoader(t, &fakeProcessor{}, loaderTestConfig{cacheSize: 1000, maxBytes: 1})
 	require.NoError(t, sl.putSnapshot(key, richSnapshot(key), utils.ClusterInfo{}, false, false))
 
 	requireSnapshotCached(t, sl, key, true)
-	if entries, total := sl.cache.Len(), sl.totalBytes(); entries != 1 || total <= sl.maxBytes {
-		t.Fatalf("oversized sole entry: got (entries=%d, bytes=%d), want (1, >%d)", entries, total, sl.maxBytes)
-	}
+	require.Equal(t, sl.maxBytes, sl.totalBytes())
+	entry, ok := sl.cache.Peek(key)
+	require.True(t, ok)
+	require.Empty(t, entry.encoded)
 }
 
 // richSnapshot builds a snapshot exercising all five session states.

@@ -29,12 +29,9 @@ const (
 	// DefaultSessionCacheMaxMemory bounds the memory held by cached dead-session
 	// snapshots, as a Kubernetes quantity. "0" disables the bound.
 	//
-	// This is a soft bound on the idle resident cache, not a hard cap on process memory.
-	// Real usage can exceed it in three ways:
-	//   - add-then-evict: cache momentarily holds oldTotal + newEntry
-	//   - one large session: a single snapshot bigger than the whole budget is kept
-	//   - decoded copies: in-flight requests hold a decoded *SessionSnapshot outside the
-	//     budget; concurrent requests for one session share a single copy
+	// The budget counts compressed bytes. An entry awaiting encoding reserves the
+	// entire budget; decoded snapshots and the single background encoder's buffers
+	// remain outside it. Oversized entries retain only decoded state with a full-budget reservation.
 	DefaultSessionCacheMaxMemory = "2Gi"
 
 	// livenessCheckInterval throttles how often Revalidate asks Kubernetes
@@ -67,11 +64,15 @@ type processor interface {
 	IsDead(ctx context.Context, info utils.ClusterInfo) (bool, error)
 }
 
-// cacheEntry holds the snapshot as compressed JSON bytes plus a weak reference to its decoded form.
+// cacheEntry normally retains compressed JSON and a weak decoded reference.
+// Decoded-only entries hold a strong reference and reserve the full byte budget.
 type cacheEntry struct {
-	encoded []byte
-	mu      sync.Mutex // one decode at a time per entry
-	decoded weak.Pointer[eventserver.SessionSnapshot]
+	encodedSize int // guarded by mu; known even when oversized bytes are discarded
+	encoded     []byte
+	resident    *eventserver.SessionSnapshot // strong reference while compressed bytes are unavailable
+	bytes       int                          // guarded by SessionLoader.mu
+	mu          sync.Mutex                   // one decode at a time per entry
+	decoded     weak.Pointer[eventserver.SessionSnapshot]
 
 	// info is kept so Revalidate can reload the session in the background.
 	info utils.ClusterInfo
@@ -98,10 +99,14 @@ type SessionLoader struct {
 	// mu guards the byte-budget read-modify-write and every Remove, so a
 	// concurrent renewTTL cannot resurrect a removed entry.
 	mu             sync.Mutex
+	stopping       bool
 	sf             singleflight.Group
 	serverCtx      context.Context
 	processTimeout time.Duration
-	// wg tracks background liveness checks and reloads started by Revalidate.
+	// encoding bounds the processing/encoding pipeline to one session at a time.
+	encoding chan struct{}
+	encode   func(context.Context, *eventserver.SessionSnapshot) ([]byte, error)
+	// wg tracks background encoding, persistence, and revalidation.
 	wg sync.WaitGroup
 }
 
@@ -109,6 +114,8 @@ type SessionLoader struct {
 func NewSessionLoader(serverCtx context.Context, p processor, processTimeout time.Duration, cacheSize, cacheMaxBytes int, cacheTTL time.Duration) *SessionLoader {
 	return &SessionLoader{
 		processor:      p,
+		encoding:       make(chan struct{}, 1),
+		encode:         eventserver.EncodeSnapshotContext,
 		cache:          expirable.NewLRU[string, *cacheEntry](cacheSize, func(_ string, _ *cacheEntry) { telemetry.Evictions.Inc() }, cacheTTL),
 		maxBytes:       cacheMaxBytes,
 		serverCtx:      serverCtx,
@@ -126,22 +133,31 @@ func (s *SessionLoader) GetSnapshot(clusterSessionKey string) (*eventserver.Sess
 	s.renewTTL(clusterSessionKey)
 
 	entry.mu.Lock()
-	defer entry.mu.Unlock()
+	if entry.resident != nil {
+		snap := entry.resident
+		entry.mu.Unlock()
+		return snap, true
+	}
 	if snap := entry.decoded.Value(); snap != nil {
+		entry.mu.Unlock()
 		return snap, true
 	}
 	snap, err := eventserver.DecodeSnapshot(entry.encoded)
 	if err != nil {
 		// A corrupt entry should be impossible since we encoded it ourselves.
 		// If it ever happens, report a miss so it can be re-processed.
+		entry.mu.Unlock()
 		logrus.Errorf("Dropping corrupt cache entry for session %q: %v", clusterSessionKey, err)
 		s.mu.Lock()
-		s.cache.Remove(clusterSessionKey)
+		if current, ok := s.cache.Peek(clusterSessionKey); ok && current == entry {
+			s.cache.Remove(clusterSessionKey)
+		}
 		s.mu.Unlock()
 		return nil, false
 	}
 	// freed by GC once no request holds snap, the next caller decodes again
 	entry.decoded = weak.Make(snap)
+	entry.mu.Unlock()
 	return snap, true
 }
 
@@ -193,7 +209,11 @@ func (s *SessionLoader) Revalidate(clusterSessionKey string) {
 		return
 	}
 
-	s.wg.Go(func() {
+	if !s.beginTask() {
+		return
+	}
+	go func() {
+		defer s.wg.Done()
 		checkCtx, cancel := context.WithTimeout(s.serverCtx, livenessCheckTimeout)
 		dead, err := s.processor.IsDead(checkCtx, entry.info)
 		cancel()
@@ -224,7 +244,7 @@ func (s *SessionLoader) Revalidate(clusterSessionKey string) {
 		}
 		s.markFinal(clusterSessionKey)
 		logrus.Infof("Reloaded session %q after its RayCluster was deleted", clusterSessionKey)
-	})
+	}()
 }
 
 // markFinal ends revalidation for the entry. Revalidate calls it after reloading
@@ -242,7 +262,24 @@ func (s *SessionLoader) markFinal(clusterSessionKey string) {
 // Wait blocks until background reloads and snapshot writes finish. Call at shutdown after
 // canceling serverCtx.
 func (s *SessionLoader) Wait() {
+	// Close admission under the same lock used by beginTask.
+	s.mu.Lock()
+	if s.serverCtx.Err() != nil {
+		s.stopping = true
+	}
+	s.mu.Unlock()
 	s.wg.Wait()
+}
+
+// beginTask pairs task admission with shutdown's Wait barrier.
+func (s *SessionLoader) beginTask() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping || s.serverCtx.Err() != nil {
+		return false
+	}
+	s.wg.Add(1)
+	return true
 }
 
 func (s *SessionLoader) load(ctx context.Context, info utils.ClusterInfo, force bool) (live bool, err error) {
@@ -256,7 +293,9 @@ func (s *SessionLoader) load(ctx context.Context, info utils.ClusterInfo, force 
 		if entry, ok := s.cache.Get(clusterSessionKey); ok {
 			telemetry.Hits.Inc()
 			measurement := telemetry.New()
-			measurement.SnapshotSize(len(entry.encoded))
+			entry.mu.Lock()
+			measurement.SnapshotSize(entry.encodedSize)
+			entry.mu.Unlock()
 			measurement.Finish(clusterSessionKey, "success", true)
 			return false, nil
 		}
@@ -268,6 +307,10 @@ func (s *SessionLoader) load(ctx context.Context, info utils.ClusterInfo, force 
 	// SIGTERM, serverCtx is canceled immediately, causing any in-flight cold-load
 	// requests to return ctx.Err() and clients to receive HTTP 500.
 	ch := s.sf.DoChan(clusterSessionKey, func() (any, error) {
+		if !s.beginTask() {
+			return nil, s.serverCtx.Err()
+		}
+		defer s.wg.Done()
 		loadCtx, cancel := context.WithTimeout(s.serverCtx, s.processTimeout)
 		defer cancel()
 		return s.doLoadSession(loadCtx, info, clusterSessionKey, force)
@@ -315,7 +358,9 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 
 	if !force {
 		if entry, ok := s.cache.Get(clusterSessionKey); ok {
-			measurement.SnapshotSize(len(entry.encoded))
+			entry.mu.Lock()
+			measurement.SnapshotSize(entry.encodedSize)
+			entry.mu.Unlock()
 			hit = true
 			return false, nil
 		}
@@ -327,8 +372,26 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 		return false, nil
 	}
 
+	// Acquire before processing so a completed snapshot never waits for a worker.
+	// Cache hits (including requests sharing the pending snapshot) bypass this slot.
+	select {
+	case s.encoding <- struct{}{}:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	background := false
+	defer func() {
+		if !background {
+			<-s.encoding
+		}
+	}()
+
 	status, snap, err := s.processor.ProcessSession(ctx, info)
 	if err != nil {
+		return false, err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 
@@ -351,14 +414,13 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 			// sighting and Revalidate reloads after one more interval instead of two.
 			seenDead = needsRevalidation && status == SessionStatusProcessed
 		}
-		if err := s.putSnapshot(clusterSessionKey, snap, info, needsRevalidation, seenDead, measurement); err != nil {
-			return false, err
-		}
-		if fingerprint != "" {
-			if entry, ok := s.cache.Peek(clusterSessionKey); ok {
-				asyncSummary = s.persistSnapshot(clusterSessionKey, fingerprint, entry, measurement, loadDone)
-			}
-		}
+		entry := s.storeEncodedSnapshot(clusterSessionKey, snap, nil, info, needsRevalidation, seenDead, measurement)
+		background = true
+		asyncSummary = true
+		s.wg.Go(func() {
+			defer func() { <-s.encoding }()
+			s.encodeSnapshot(clusterSessionKey, fingerprint, entry, snap, measurement, loadDone)
+		})
 		return false, nil
 
 	case SessionStatusLive:
@@ -371,33 +433,13 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 	}
 }
 
-// putSnapshot encodes a snapshot and caches the bytes.
-//
-// Use JSON, not gob since snapshots have map[string]any CustomFields and gob requires
-// registering concrete types and fails to round-trip the arbitrary nested values reliably.
-func (s *SessionLoader) putSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, info utils.ClusterInfo, needsRevalidation, seenDead bool, measurements ...*telemetry.Load) error {
-	var measurement *telemetry.Load
-	if len(measurements) > 0 {
-		measurement = measurements[0]
-	}
-	start := time.Now()
-	encoded, err := eventserver.EncodeSnapshot(snap)
-	measurement.Phase("snapshot_encode", start)
-	measurement.SnapshotSize(len(encoded))
-	if err != nil {
-		logrus.Errorf("Failed to encode snapshot for session %q: %v", clusterSessionKey, err)
-		return fmt.Errorf("encode snapshot for session %q: %w", clusterSessionKey, err)
-	}
-
-	s.storeEncodedSnapshot(clusterSessionKey, snap, encoded, info, needsRevalidation, seenDead, measurement)
-	return nil
-}
-
-func (s *SessionLoader) storeEncodedSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, encoded []byte, info utils.ClusterInfo, needsRevalidation, seenDead bool, measurement *telemetry.Load) {
+func (s *SessionLoader) storeEncodedSnapshot(clusterSessionKey string, snap *eventserver.SessionSnapshot, encoded []byte, info utils.ClusterInfo, needsRevalidation, seenDead bool, measurement *telemetry.Load) *cacheEntry {
 	storeStart := time.Now()
 	defer measurement.Phase("cache_store", storeStart)
 	entry := &cacheEntry{
 		encoded:           encoded,
+		encodedSize:       len(encoded),
+		bytes:             len(encoded),
 		decoded:           weak.Make(snap),
 		info:              info,
 		needsRevalidation: needsRevalidation,
@@ -408,38 +450,46 @@ func (s *SessionLoader) storeEncodedSnapshot(clusterSessionKey string, snap *eve
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cache.Add(clusterSessionKey, entry)
-	s.evictToByteBudget()
+	if encoded == nil || (s.maxBytes > 0 && len(encoded) > s.maxBytes) {
+		entry.encoded = nil
+		entry.resident = snap
+		entry.bytes = s.maxBytes
+	}
+	s.cache.Remove(clusterSessionKey)
+	if s.makeRoom(entry.bytes) {
+		s.cache.Add(clusterSessionKey, entry)
+	}
+	return entry
 }
 
-// evictToByteBudget evicts LRU entries until the total cached bytes < maxBytes.
-func (s *SessionLoader) evictToByteBudget() {
+// makeRoom runs under mu before publishing bytes, so the cache never exceeds its budget.
+func (s *SessionLoader) makeRoom(bytes int) bool {
 	if s.maxBytes <= 0 {
-		return
+		return true
 	}
-	// Recompute after each removal: RemoveOldest may drop TTL-expired entries that totalBytes skips.
-	for s.totalBytes() > s.maxBytes && s.cache.Len() > 1 {
+	if bytes > s.maxBytes {
+		return false
+	}
+	for s.totalBytesLocked() > s.maxBytes-bytes {
 		if _, _, ok := s.cache.RemoveOldest(); !ok {
-			logrus.Errorf("byte-budget eviction stalled: RemoveOldest failed with %d entries, %d bytes (budget %d)",
-				s.cache.Len(), s.totalBytes(), s.maxBytes)
-			break
+			return false
 		}
 	}
-	if total := s.totalBytes(); total > s.maxBytes {
-		if s.cache.Len() == 1 {
-			logrus.Warnf("single cached snapshot exceeds byte budget (%d > %d bytes); keeping it", total, s.maxBytes)
-		} else {
-			logrus.Errorf("cache still over byte budget after eviction (%d > %d bytes, %d entries)",
-				total, s.maxBytes, s.cache.Len())
-		}
-	}
+	return true
 }
 
-// totalBytes sums the encoded size of every cached entry.
+// totalBytes includes reservations for entries awaiting encoding.
 func (s *SessionLoader) totalBytes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.totalBytesLocked()
+}
+
+// totalBytesLocked requires mu.
+func (s *SessionLoader) totalBytesLocked() int {
 	total := 0
 	for _, entry := range s.cache.Values() {
-		total += len(entry.encoded)
+		total += entry.bytes
 	}
 	return total
 }

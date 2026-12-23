@@ -27,6 +27,9 @@ func TestLoadSummary(t *testing.T) {
 	l.Event("FUTURE_EVENT", false)
 	l.Event("FUTURE_EVENT", false)
 	l.Phase("list", time.Now().Add(-time.Second))
+	l.Complete()
+	frozenDuration := l.completed.Sub(l.started).Seconds()
+	l.Phase("snapshot_encode_background", time.Now().Add(-time.Second))
 	l.SnapshotSize(123)
 	l.Finish("example/session", "failure", false)
 	lines := bytes.Split(bytes.TrimSpace(output.Bytes()), []byte("\n"))
@@ -34,6 +37,8 @@ func TestLoadSummary(t *testing.T) {
 	var summary map[string]any
 	require.NoError(t, json.Unmarshal(lines[1], &summary))
 	assert.Equal(t, "failure", summary["outcome"])
+	assert.InDelta(t, frozenDuration, summary["duration_seconds"], 0)
+	assert.GreaterOrEqual(t, summary["snapshot_encode_background_seconds"].(float64), 1.0)
 	assert.InDelta(t, 2, summary["unsupported_by_type"].(map[string]any)["FUTURE_EVENT"], 0)
 	assert.InDelta(t, 123, summary["snapshot_bytes"], 0)
 	assert.GreaterOrEqual(t, summary["list_seconds"].(float64), 1.0)

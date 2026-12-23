@@ -272,8 +272,13 @@ cache occupancy, and in-flight loads use no session labels. Unknown event types
 share the `unsupported` metric label. Each load emits a `Session load summary`
 structured log with its session, outcome, phase durations, source counts, event
 counts (including unknown types), and encoded snapshot size. Phase durations
-measure time spent in each operation; the total includes liveness checks and
-other work as well.
+measure time spent in each operation. `duration_seconds` ends when the decoded
+snapshot is ready to serve; `snapshot_encode_background_seconds` measures encoding
+that follows it. Cold-load summaries are emitted after background encoding and
+persistence finish, and retain the actual encoded `snapshot_bytes`. A cache hit
+before encoding succeeds reports `snapshot_bytes=0`.
+`historyserver_snapshot_encodes_total{result}` counts encoding successes and errors;
+an encoding error is logged and leaves the decoded snapshot available.
 
 Set `--enable-pprof` to expose `/debug/pprof/` on the same HTTP listener for CPU
 and heap profiling. Profiling is disabled by default. Restrict access to this
@@ -292,8 +297,15 @@ other backends use their existing reader methods until they implement
 
 Finished snapshots transfer their owned state into the cache. The cache stores
 streamed, gzip-compressed JSON and interns repeated task strings when decoding a
-cache entry. `--session-cache-max-memory` counts compressed bytes; the decoded
-snapshot held by active requests remains outside that soft budget.
+cache entry. `--session-cache-max-memory` counts compressed bytes and reserves the
+full budget for a snapshot awaiting encoding. Encoding completion replaces the
+reservation with the actual compressed size. An oversized snapshot retains only
+decoded state with a full-budget reservation, keeping the initial response usable.
+Decoded snapshots and the encoder's buffers remain outside this budget. Encoding
+failures retain a decoded entry and its reservation until eviction. One pipeline
+slot is acquired before processing and held through background encoding and
+persistence, bounding retained work and serializing cold loads and reloads across
+sessions. Cache hits can serve the fully loaded decoded snapshot during encoding.
 
 `--http-write-timeout` sets the HTTP write deadline (default: `35s`). Set it above
 the intended load duration, or to `0` to disable it, when serving long loads.
@@ -331,12 +343,12 @@ snapshot key. The file header also validates session identity, schema version, a
 fingerprint before decoding. Snapshot state taken from a running cluster retains
 its liveness revalidation state after restart. Forced reloads always read raw events.
 
-Successful loads write their compressed cache entry in the background, using a
-temporary file and atomic rename. One writer is allowed per server; additional
-writes are skipped while it is busy. Read, validation, and write failures retain
+Successful loads encode and write their snapshot in the background, using a
+temporary file and atomic rename. One encoding/write pipeline is allowed per
+server. Read, validation, and write failures retain
 the source-loading path and the memory cache. The writer can retain one encoded
-entry outside the memory cache's byte budget. `SessionLoader.Wait` drains writes
-at shutdown.
+entry outside the memory cache's byte budget. `SessionLoader.Wait` drains encoding
+and writes after server cancellation at shutdown.
 
 `historyserver_snapshot_operations_total{operation,result}` counts read hits,
 misses, invalidations, errors, and bypasses, and write successes, errors, and busy

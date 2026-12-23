@@ -21,12 +21,13 @@ var (
 	Hits               = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_cache_hits_total", Help: "Session cache hits."})
 	Misses             = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_cache_misses_total", Help: "Session cache misses."})
 	Evictions          = prometheus.NewCounter(prometheus.CounterOpts{Name: "historyserver_cache_evictions_total", Help: "Session cache removals, including expiry."})
+	SnapshotEncodes    = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "historyserver_snapshot_encodes_total", Help: "Background snapshot encodes by result."}, []string{"result"})
 	SnapshotOperations = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "historyserver_snapshot_operations_total", Help: "Persisted snapshot reads and writes by result."}, []string{"operation", "result"})
 	InFlight           = prometheus.NewGauge(prometheus.GaugeOpts{Name: "historyserver_in_flight_loads", Help: "Session loads in progress."})
 )
 
 func init() {
-	prometheus.MustRegister(Duration, Bytes, Objects, Events, Hits, Misses, Evictions, InFlight, SnapshotOperations)
+	prometheus.MustRegister(Duration, Bytes, Objects, Events, Hits, Misses, Evictions, InFlight, SnapshotOperations, SnapshotEncodes)
 }
 
 type contextKey struct{}
@@ -99,7 +100,7 @@ func (l *Load) Finish(session, outcome string, hit bool) {
 	}
 	Duration.WithLabelValues(outcome).Observe(elapsed.Seconds())
 	fields := logrus.Fields{"session": session, "outcome": outcome, "duration_seconds": elapsed.Seconds(), "objects": l.objects, "bytes_read": l.bytes, "events_by_type": l.events, "unsupported_by_type": l.unsupported, "snapshot_bytes": l.snapshotBytes, "cache_hit": hit, "snapshot_read": l.snapshotRead, "snapshot_write": l.snapshotWrite}
-	for _, phase := range []string{"list", "fetch_read", "decode_process", "snapshot_build", "snapshot_encode", "cache_store", "snapshot_read", "snapshot_write"} {
+	for _, phase := range []string{"list", "fetch_read", "decode_process", "snapshot_build", "snapshot_encode_background", "cache_store", "snapshot_read", "snapshot_write"} {
 		fields[phase+"_seconds"] = l.phases[phase].Seconds()
 	}
 	logrus.WithFields(fields).Info("Session load summary")
