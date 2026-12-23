@@ -13,6 +13,7 @@ import (
 
 	"github.com/ray-project/kuberay/historyserver/pkg/eventserver"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage/clusterlogs"
 	"github.com/ray-project/kuberay/historyserver/pkg/telemetry"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -131,4 +132,26 @@ func (p *SessionProcessor) IsDead(ctx context.Context, session utils.ClusterInfo
 // or deadline exceeded.
 func isCtxCanceled(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// SourceFingerprint validates snapshot eligibility and fingerprints the complete
+// source listing. A live-proxy configuration still checks liveness before using
+// an archived snapshot.
+func (p *SessionProcessor) SourceFingerprint(ctx context.Context, session utils.ClusterInfo) (string, error) {
+	if !p.serveRunningClusters {
+		dead, err := p.IsDead(ctx, session)
+		if err != nil {
+			return "", err
+		}
+		if !dead {
+			return "", errSnapshotIneligible
+		}
+	}
+	source, ok := p.reader.(storage.SourceFingerprinter)
+	if !ok {
+		return "", fmt.Errorf("storage backend cannot fingerprint source objects")
+	}
+	start := time.Now()
+	defer telemetry.FromContext(ctx).Phase("list", start)
+	return source.SessionFingerprint(ctx, clusterlogs.Prefix("", session), session.SessionName)
 }
