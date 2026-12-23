@@ -48,8 +48,12 @@ const (
 // SessionProcessor processes a single session end-to-end: dead detection and
 // event parsing. It is stateless across sessions and safe for concurrent use.
 type SessionProcessor struct {
-	reader    storage.StorageReader
-	k8sClient client.Client
+	// LoadWorkers bounds simultaneous object streams. Zero uses twice GOMAXPROCS.
+	LoadWorkers int
+	// ParseWorkers bounds concurrent JSON decodes. Zero uses GOMAXPROCS.
+	ParseWorkers int
+	reader       storage.StorageReader
+	k8sClient    client.Client
 	// serveRunningClusters builds snapshots for sessions whose RayCluster CR
 	// still exists, instead of reporting them as live. Set when the live proxy
 	// is disabled, so running clusters are served from storage.
@@ -87,6 +91,8 @@ func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.Clu
 
 	// Use per-call EventHandler so ingestion maps become GC-eligible once the snapshot is built.
 	h := eventserver.NewEventHandler(telemetry.Reader(p.reader, telemetry.FromContext(ctx)))
+	h.LoadWorkers = p.LoadWorkers
+	h.ParseWorkers = p.ParseWorkers
 	if err := h.ProcessSingleSession(ctx, session); err != nil {
 		if isCtxCanceled(err) {
 			return SessionStatusCanceled, nil, err
@@ -95,7 +101,7 @@ func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.Clu
 	}
 
 	start := time.Now()
-	snap := h.BuildSnapshot(session)
+	snap := h.TakeSnapshot(session)
 	telemetry.FromContext(ctx).Phase("snapshot_build", start)
 	if !dead {
 		return SessionStatusProcessedRunning, snap, nil

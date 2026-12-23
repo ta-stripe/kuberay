@@ -278,3 +278,38 @@ other work as well.
 Set `--enable-pprof` to expose `/debug/pprof/` on the same HTTP listener for CPU
 and heap profiling. Profiling is disabled by default. Restrict access to this
 listener when enabling profiling, because profiles can contain application data.
+
+## Bounded session loading
+
+`--session-load-workers` bounds concurrent object reads and independent listing
+requests (default: twice `GOMAXPROCS`). `--session-parse-workers` bounds concurrent
+JSON decode batches (default: `GOMAXPROCS`). Reads use bounded batches and merge in
+source listing order, including event order within each file, so completion order
+does not change metadata precedence. JSONL, legacy JSON arrays, and gzip files
+are supported. S3 reads and listings use the session's cancellation context;
+other backends use their existing reader methods until they implement
+`storage.ContextReader`.
+
+Finished snapshots transfer their owned state into the cache. The cache stores
+streamed, gzip-compressed JSON and interns repeated task strings when decoding a
+cache entry. `--session-cache-max-memory` counts compressed bytes; the decoded
+snapshot held by active requests remains outside that soft budget.
+
+`--http-write-timeout` sets the HTTP write deadline (default: `35s`). Set it above
+the intended load duration, or to `0` to disable it, when serving long loads.
+`--session-process-timeout` still caps the load itself. Phase timings in load
+summaries sum work across workers and can exceed elapsed time.
+
+Run the synthetic filesystem benchmark from `historyserver/`:
+
+```sh
+GOMAXPROCS=3 GOMEMLIMIT=9625MiB GOGC=100 go test ./pkg/eventserver -run '^$' -bench '^BenchmarkSessionLoad$' -benchtime=1x -count=3 -benchmem
+```
+
+It generates 32 files with 65,536 task definitions and lifecycle events, including
+repeated 1 KiB runtime environments, in a test temporary directory. Results
+include reads, parsing, merges, snapshot construction, and cache encoding. It
+reports MiB/s, ns/event, allocations, and sampled peak heap. The legacy comparison
+uses whole-file reads, map decoding, deep-copy snapshots, and uncompressed cache
+encoding. Filesystem results do not measure object-store network performance or
+prove the memory requirements of a larger session.

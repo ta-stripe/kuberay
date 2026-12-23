@@ -100,6 +100,10 @@ func (r *LogEventReader) readEventFile(prefix, filePath string, jobEventMap *typ
 		return fmt.Errorf("failed to get content for %s", filePath)
 	}
 
+	if closer, ok := ioReader.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
+
 	// Use a moderate initial buffer (64KB); readLineWithLimit handles long-line
 	// draining so we never accumulate more than maxLineLengthLimit in memory.
 	br := bufio.NewReaderSize(ioReader, 64*1024)

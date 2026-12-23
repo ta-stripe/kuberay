@@ -6,9 +6,11 @@ import (
 	"flag"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
@@ -46,8 +48,17 @@ func main() {
 	flag.IntVar(&sessionCacheSize, "session-cache-size", historyserver.DefaultSessionCacheSize, "Max number of dead-session snapshots held in the LRU cache.")
 	flag.StringVar(&sessionCacheMaxMemory, "session-cache-max-memory", historyserver.DefaultSessionCacheMaxMemory, `Soft cap on memory held by cached snapshots, as a Kubernetes quantity (e.g. "1Gi"); tune under pod memory. "0" disables the bound.`)
 	flag.DurationVar(&sessionCacheTTL, "session-cache-ttl", historyserver.DefaultSessionCacheTTL, "How long a dead-session snapshot stays cached after last access. 0 disables TTL.")
+	loadWorkers := flag.Int("session-load-workers", 2*runtime.GOMAXPROCS(0), "Maximum concurrent event object streams and listing requests.")
+	parseWorkers := flag.Int("session-parse-workers", runtime.GOMAXPROCS(0), "Maximum concurrent event decodes.")
+	writeTimeout := flag.Duration("http-write-timeout", 35*time.Second, "HTTP response write timeout; zero disables the deadline.")
 	enablePprof := flag.Bool("enable-pprof", false, "Expose profiling endpoints on the HTTP server.")
 	flag.Parse()
+	if *loadWorkers <= 0 || *parseWorkers <= 0 {
+		logrus.Fatal("session load and parse worker counts must be positive")
+	}
+	if *writeTimeout < 0 {
+		logrus.Fatal("http-write-timeout must be nonnegative")
+	}
 
 	if val := os.Getenv("STORAGE_BACKEND"); val != "" {
 		storageBackend = val
@@ -129,6 +140,8 @@ func main() {
 	// collector has uploaded so far, the same way a dead one is.
 	serveRunningClusters := !enableLiveClusters
 	processor := historyserver.NewSessionProcessor(reader, cliMgr.Client(), serveRunningClusters)
+	processor.LoadWorkers = *loadWorkers
+	processor.ParseWorkers = *parseWorkers
 	sessionLoader := historyserver.NewSessionLoader(serverCtx, processor, sessionProcessTimeout, sessionCacheSize, sessionCacheMaxBytes, sessionCacheTTL)
 
 	// ServerHandler.Run consumes a stop chan; bridge serverCtx into it.
@@ -146,6 +159,7 @@ func main() {
 	}
 
 	handler.EnablePprof = *enablePprof
+	handler.WriteTimeout = *writeTimeout
 	wg.Go(func() {
 		if err := handler.Run(stop); err != nil {
 			logrus.Errorf("HTTP server exited with error: %v", err)
