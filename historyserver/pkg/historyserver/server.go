@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/http/pprof"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/sirupsen/logrus"
 	"k8s.io/client-go/transport"
 
@@ -15,6 +18,9 @@ import (
 )
 
 type ServerHandler struct {
+	EnablePprof bool
+	// WriteTimeout bounds HTTP responses; zero disables the write deadline.
+	WriteTimeout time.Duration
 	maxClusters  int
 	rootDir      string
 	dashboardDir string
@@ -40,6 +46,7 @@ func NewServerHandler(
 	enableLiveClusters bool,
 ) (*ServerHandler, error) {
 	handler := &ServerHandler{
+		WriteTimeout:  35 * time.Second,
 		reader:        reader,
 		clientManager: clientManager,
 		sessionLoader: sessionLoader,
@@ -85,11 +92,13 @@ func NewServerHandler(
 
 func (s *ServerHandler) Run(stop <-chan struct{}) error {
 	s.RegisterRouter()
+	mux := s.observabilityHandler()
 	port := ":8080"
 	server := &http.Server{
+		Handler:      mux,
 		Addr:         port,             // Listen address
 		ReadTimeout:  5 * time.Second,  // Read timeout
-		WriteTimeout: 35 * time.Second, // Write response timeout (must be >= httpClient.Timeout for proxy requests)
+		WriteTimeout: s.WriteTimeout,   // Write response timeout (must be >= httpClient.Timeout for proxy requests)
 		IdleTimeout:  60 * time.Second, // Idle timeout
 	}
 	go func() {
@@ -112,4 +121,24 @@ func (s *ServerHandler) Run(stop <-chan struct{}) error {
 		log.Fatalf("Ray HistoryServer forced to shutdown: %v", err)
 	}
 	return nil
+}
+
+func (s *ServerHandler) observabilityHandler() http.Handler {
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "historyserver_cache_entries", Help: "Cached sessions."}, func() float64 { return float64(s.sessionLoader.cache.Len()) }))
+	registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "historyserver_cache_bytes", Help: "Encoded snapshot bytes in memory."}, func() float64 { return float64(s.sessionLoader.totalBytes()) }))
+	mux := http.NewServeMux()
+	mux.Handle("/", http.DefaultServeMux)
+	mux.Handle("/metrics", promhttp.HandlerFor(prometheus.Gatherers{prometheus.DefaultGatherer, registry}, promhttp.HandlerOpts{}))
+	if s.EnablePprof {
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	} else {
+		mux.Handle("/debug/pprof/", http.NotFoundHandler())
+	}
+
+	return mux
 }

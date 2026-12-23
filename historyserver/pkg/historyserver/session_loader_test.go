@@ -530,8 +530,11 @@ func TestCache_ByteBudgetEviction(t *testing.T) {
 	s1 := richSnapshot(olderKey)
 
 	// Budget large enough for one richSnapshot but not two.
-	enc1, _ := json.Marshal(s1)
-	maxBytes := len(enc1) + 1
+	enc1, err := eventserver.EncodeSnapshot(s1)
+	require.NoError(t, err)
+	enc2, err := eventserver.EncodeSnapshot(richSnapshot(newerKey))
+	require.NoError(t, err)
+	maxBytes := max(len(enc1), len(enc2)) + 1
 	sl := newTestLoader(t, &fakeProcessor{}, loaderTestConfig{cacheSize: 1000, maxBytes: maxBytes})
 
 	require.NoError(t, sl.putSnapshot(olderKey, s1, utils.ClusterInfo{}, false, false))

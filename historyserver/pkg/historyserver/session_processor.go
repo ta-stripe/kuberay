@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/ray-project/kuberay/historyserver/pkg/eventserver"
 	"github.com/ray-project/kuberay/historyserver/pkg/storage"
+	"github.com/ray-project/kuberay/historyserver/pkg/storage/clusterlogs"
+	"github.com/ray-project/kuberay/historyserver/pkg/telemetry"
 	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 )
@@ -46,8 +49,12 @@ const (
 // SessionProcessor processes a single session end-to-end: dead detection and
 // event parsing. It is stateless across sessions and safe for concurrent use.
 type SessionProcessor struct {
-	reader    storage.StorageReader
-	k8sClient client.Client
+	// LoadWorkers bounds simultaneous object streams. Zero uses twice GOMAXPROCS.
+	LoadWorkers int
+	// ParseWorkers bounds concurrent JSON decodes. Zero uses GOMAXPROCS.
+	ParseWorkers int
+	reader       storage.StorageReader
+	k8sClient    client.Client
 	// serveRunningClusters builds snapshots for sessions whose RayCluster CR
 	// still exists, instead of reporting them as live. Set when the live proxy
 	// is disabled, so running clusters are served from storage.
@@ -84,7 +91,9 @@ func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.Clu
 	}
 
 	// Use per-call EventHandler so ingestion maps become GC-eligible once the snapshot is built.
-	h := eventserver.NewEventHandler(p.reader)
+	h := eventserver.NewEventHandler(telemetry.Reader(p.reader, telemetry.FromContext(ctx)))
+	h.LoadWorkers = p.LoadWorkers
+	h.ParseWorkers = p.ParseWorkers
 	if err := h.ProcessSingleSession(ctx, session); err != nil {
 		if isCtxCanceled(err) {
 			return SessionStatusCanceled, nil, err
@@ -92,10 +101,13 @@ func (p *SessionProcessor) ProcessSession(ctx context.Context, session utils.Clu
 		return SessionStatusEventsErr, nil, fmt.Errorf("process events for %s/%s: %w", session.Namespace, session.Name, err)
 	}
 
+	start := time.Now()
+	snap := h.TakeSnapshot(session)
+	telemetry.FromContext(ctx).Phase("snapshot_build", start)
 	if !dead {
-		return SessionStatusProcessedRunning, h.BuildSnapshot(session), nil
+		return SessionStatusProcessedRunning, snap, nil
 	}
-	return SessionStatusProcessed, h.BuildSnapshot(session), nil
+	return SessionStatusProcessed, snap, nil
 }
 
 // IsDead determines if the RayCluster CR is absent.
@@ -120,4 +132,26 @@ func (p *SessionProcessor) IsDead(ctx context.Context, session utils.ClusterInfo
 // or deadline exceeded.
 func isCtxCanceled(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// SourceFingerprint validates snapshot eligibility and fingerprints the complete
+// source listing. A live-proxy configuration still checks liveness before using
+// an archived snapshot.
+func (p *SessionProcessor) SourceFingerprint(ctx context.Context, session utils.ClusterInfo) (string, error) {
+	if !p.serveRunningClusters {
+		dead, err := p.IsDead(ctx, session)
+		if err != nil {
+			return "", err
+		}
+		if !dead {
+			return "", errSnapshotIneligible
+		}
+	}
+	source, ok := p.reader.(storage.SourceFingerprinter)
+	if !ok {
+		return "", fmt.Errorf("storage backend cannot fingerprint source objects")
+	}
+	start := time.Now()
+	defer telemetry.FromContext(ctx).Phase("list", start)
+	return source.SessionFingerprint(ctx, clusterlogs.Prefix("", session), session.SessionName)
 }

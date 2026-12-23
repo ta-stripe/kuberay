@@ -107,7 +107,7 @@ func (r *RayLogsHandler) _listFiles(prefix string, delimiter string, onlyBase bo
 	listInput := &s3.ListObjectsV2Input{
 		Bucket:    new(r.S3Bucket),
 		Prefix:    new(prefix + "/"),
-		MaxKeys:   aws.Int64(100),
+		MaxKeys:   aws.Int64(1000),
 		Delimiter: new(delimiter),
 	}
 
@@ -139,6 +139,60 @@ func (r *RayLogsHandler) _listFiles(prefix string, delimiter string, onlyBase bo
 	}
 
 	return files
+}
+
+// ListFilesContext lists one hierarchy level with the caller's cancellation budget.
+func (r *RayLogsHandler) ListFilesContext(ctx context.Context, prefix, dir string) ([]string, error) {
+	files := []string{}
+	err := r.S3Client.ListObjectsV2PagesWithContext(ctx, &s3.ListObjectsV2Input{
+		Bucket: new(r.S3Bucket), Prefix: new(path.Join(r.S3RootDir, prefix, dir) + "/"), Delimiter: new("/"), MaxKeys: aws.Int64(1000),
+	}, func(page *s3.ListObjectsV2Output, _ bool) bool {
+		for _, obj := range page.Contents {
+			files = append(files, path.Base(aws.StringValue(obj.Key)))
+		}
+		for _, obj := range page.CommonPrefixes {
+			files = append(files, path.Base(aws.StringValue(obj.Prefix))+"/")
+		}
+		return true
+	})
+	return files, err
+}
+
+// OpenContent streams an object without retaining its body in memory.
+func (r *RayLogsHandler) OpenContent(ctx context.Context, prefix, file string) (io.ReadCloser, error) {
+	fullPath := path.Join(r.S3RootDir, prefix, file)
+	result, err := r.S3Client.GetObjectWithContext(ctx, &s3.GetObjectInput{Bucket: new(r.S3Bucket), Key: new(fullPath)})
+	if err == nil {
+		return result.Body, nil
+	}
+	if result != nil && result.Body != nil {
+		_ = result.Body.Close()
+	}
+	// Preserve the legacy reader's basename fallback for older object layouts.
+	var files []string
+	listErr := r.S3Client.ListObjectsV2PagesWithContext(ctx, &s3.ListObjectsV2Input{Bucket: new(r.S3Bucket), Prefix: new(path.Dir(fullPath) + "/"), MaxKeys: aws.Int64(1000)}, func(page *s3.ListObjectsV2Output, _ bool) bool {
+		for _, obj := range page.Contents {
+			files = append(files, aws.StringValue(obj.Key))
+		}
+		return true
+	})
+	if listErr != nil {
+		return nil, fmt.Errorf("get object: %w; fallback listing: %w", err, listErr)
+	}
+	for _, key := range files {
+		if path.Base(key) != path.Base(fullPath) {
+			continue
+		}
+		result, err = r.S3Client.GetObjectWithContext(ctx, &s3.GetObjectInput{Bucket: new(r.S3Bucket), Key: new(key)})
+		if err == nil {
+			return result.Body, nil
+		}
+		if result != nil && result.Body != nil {
+			_ = result.Body.Close()
+		}
+		return nil, err
+	}
+	return nil, err
 }
 
 func (r *RayLogsHandler) ListFiles(prefix string, dir string) []string {
@@ -175,7 +229,7 @@ func (r *RayLogsHandler) List() (res []utils.ClusterInfo) {
 		listInput := &s3.ListObjectsV2Input{
 			Bucket:    new(r.S3Bucket),
 			Prefix:    new(prefix),
-			MaxKeys:   aws.Int64(100),
+			MaxKeys:   aws.Int64(1000),
 			Delimiter: new(""),
 		}
 
