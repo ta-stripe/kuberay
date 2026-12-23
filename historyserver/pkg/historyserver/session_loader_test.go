@@ -564,7 +564,7 @@ func TestCache_ByteBudgetKeepsOversizedDecodedEntry(t *testing.T) {
 	require.NoError(t, sl.putSnapshot(key, richSnapshot(key), utils.ClusterInfo{}, false, false))
 
 	requireSnapshotCached(t, sl, key, true)
-	require.Equal(t, sl.maxBytes, sl.totalBytes())
+	require.Zero(t, sl.totalBytes())
 	entry, ok := sl.cache.Peek(key)
 	require.True(t, ok)
 	require.Empty(t, entry.encoded)

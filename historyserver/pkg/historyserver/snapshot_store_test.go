@@ -225,7 +225,7 @@ func TestColdLoadServesBeforeEncodingAndPersists(t *testing.T) {
 			_, err = loader.LoadSession(ctx, info)
 			require.NoError(t, err)
 			assert.Equal(t, int32(1), p.callCount())
-			assert.Equal(t, loader.maxBytes, loader.totalBytes())
+			assert.Zero(t, loader.totalBytes())
 			_, _, err = loader.snapshots.read(key, p.fingerprint)
 			require.ErrorIs(t, err, os.ErrNotExist)
 
@@ -236,7 +236,11 @@ func TestColdLoadServesBeforeEncodingAndPersists(t *testing.T) {
 			decoded, err := eventserver.DecodeSnapshot(encoded)
 			require.NoError(t, err)
 			assert.Equal(t, snap, decoded)
-			assert.Equal(t, min(len(encoded), loader.maxBytes), loader.totalBytes())
+			if len(encoded) <= loader.maxBytes {
+				assert.Equal(t, len(encoded), loader.totalBytes())
+			} else {
+				assert.Zero(t, loader.totalBytes())
+			}
 			entry, ok := loader.cache.Peek(key)
 			require.True(t, ok)
 			assert.LessOrEqual(t, len(entry.encoded), loader.maxBytes)
@@ -264,8 +268,12 @@ func TestBackgroundEncodeEvictionAndShutdown(t *testing.T) {
 			loader.SetSnapshotDirectory(t.TempDir())
 			started := make(chan struct{})
 			release := make(chan struct{})
+			first := true // accessed only by the serialized encoder
 			loader.encode = func(ctx context.Context, snap *eventserver.SessionSnapshot) ([]byte, error) {
-				close(started)
+				if first {
+					first = false
+					close(started)
+				}
 				select {
 				case <-release:
 					return eventserver.EncodeSnapshotContext(ctx, snap)
@@ -278,6 +286,13 @@ func TestBackgroundEncodeEvictionAndShutdown(t *testing.T) {
 			require.NoError(t, err)
 			<-started
 			if testCase.shutdown {
+				// Queue both a same-session successor and a different-session job.
+				_, err = loader.Reload(t.Context(), info)
+				require.NoError(t, err)
+				other := info
+				other.SessionName = "another-session"
+				_, err = loader.LoadSession(t.Context(), other)
+				require.NoError(t, err)
 				cancel()
 			} else {
 				require.NoError(t, loader.putSnapshot("other", testSnapshot("other"), utils.ClusterInfo{}, false, false))
@@ -291,6 +306,7 @@ func TestBackgroundEncodeEvictionAndShutdown(t *testing.T) {
 				t.Fatal("background encoder did not stop")
 			}
 			assert.Empty(t, loader.encoding)
+			assert.Empty(t, loader.pending)
 			assert.LessOrEqual(t, loader.totalBytes(), loader.maxBytes)
 			files, err := os.ReadDir(loader.snapshots.directory)
 			require.NoError(t, err)
@@ -309,7 +325,7 @@ func TestBackgroundEncodeEvictionAndShutdown(t *testing.T) {
 	}
 }
 
-func TestReloadWaitsForBackgroundEncode(t *testing.T) {
+func TestReloadServesBeforeOrderedBackgroundWrites(t *testing.T) {
 	info := testClusterInfo()
 	key := testClusterSessionKey()
 	p := newSnapshotProcessor(info)
@@ -342,12 +358,15 @@ func TestReloadWaitsForBackgroundEncode(t *testing.T) {
 	_, err := loader.LoadSession(t.Context(), info)
 	require.NoError(t, err)
 	<-started
-	// A canceled waiter leaves the singleflight reload queued behind encoding.
-	ctx, stop := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	// Reload publishes new decoded state while its background job waits for the old one.
+	ctx, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
 	_, err = loader.Reload(ctx, info)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Equal(t, int32(1), p.callCount())
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), p.callCount())
+	pending, ok := loader.GetSnapshot(key)
+	require.True(t, ok)
+	assert.Equal(t, "reloaded", pending.Tasks[0].TaskID)
 	_, err = loader.LoadSession(t.Context(), info)
 	require.NoError(t, err)
 	close(release)
@@ -380,4 +399,102 @@ func TestBackgroundEncodeFailureKeepsDecodedSnapshot(t *testing.T) {
 	files, err := os.ReadDir(loader.snapshots.directory)
 	require.NoError(t, err)
 	assert.Empty(t, files)
+}
+
+func TestColdLoadDoesNotWaitForAnotherSessionsEncode(t *testing.T) {
+	info := testClusterInfo()
+	key := testClusterSessionKey()
+	otherInfo := info
+	otherInfo.SessionName = "session_2026-04-22_11-00-00_000000_1"
+	otherKey := utils.BuildClusterSessionKey(otherInfo.Name, otherInfo.Namespace, otherInfo.SessionName)
+	p := newSnapshotProcessor(info)
+	p.fn = func(_ context.Context, session utils.ClusterInfo) (SessionStatus, *eventserver.SessionSnapshot, error) {
+		return SessionStatusProcessed, richSnapshot(utils.BuildClusterSessionKey(session.Name, session.Namespace, session.SessionName)), nil
+	}
+	serverCtx, cancel := context.WithCancel(t.Context())
+	loader := NewSessionLoader(serverCtx, p, time.Minute, 10, 1<<20, 0)
+	loader.SetSnapshotDirectory(t.TempDir())
+	cachedKeys := []string{"cached-1", "cached-2", "cached-3", "cached-4", "cached-5"}
+	for _, cachedKey := range cachedKeys {
+		require.NoError(t, loader.putSnapshot(cachedKey, richSnapshot(cachedKey), utils.ClusterInfo{}, false, false))
+	}
+	beforeBytes := loader.totalBytes()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	otherStarted := make(chan struct{})
+	loader.encode = func(ctx context.Context, snap *eventserver.SessionSnapshot) ([]byte, error) {
+		if snap.SessionKey == key {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else {
+			close(otherStarted)
+		}
+		return eventserver.EncodeSnapshotContext(ctx, snap)
+	}
+	t.Cleanup(func() { cancel(); loader.Wait() })
+	_, err := loader.LoadSession(t.Context(), info)
+	require.NoError(t, err)
+	<-started
+	ctx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	_, err = loader.LoadSession(ctx, otherInfo)
+	require.NoError(t, err, "session B waited for session A's background encode")
+	other, ok := loader.GetSnapshot(otherKey)
+	require.True(t, ok)
+	assert.Equal(t, richSnapshot(otherKey), other)
+	assert.Equal(t, int32(2), p.callCount())
+	assert.Equal(t, beforeBytes, loader.totalBytes())
+	for _, cachedKey := range cachedKeys {
+		_, ok := loader.GetSnapshot(cachedKey)
+		assert.True(t, ok, "pending encoding evicted %s", cachedKey)
+	}
+	select {
+	case <-otherStarted:
+		t.Fatal("two encoders ran concurrently")
+	default:
+	}
+	close(release)
+	loader.Wait()
+	assert.Empty(t, loader.pending)
+	_, _, err = loader.snapshots.read(otherKey, p.fingerprint)
+	require.NoError(t, err)
+}
+
+func TestBackgroundEncodeEvictsCompressedEntriesWhenBytesArrive(t *testing.T) {
+	key := testClusterSessionKey()
+	encoded, err := eventserver.EncodeSnapshot(richSnapshot(key))
+	require.NoError(t, err)
+	serverCtx, cancel := context.WithCancel(t.Context())
+	loader := NewSessionLoader(serverCtx, newSnapshotProcessor(testClusterInfo()), time.Minute, 10, len(encoded), 0)
+	require.NoError(t, loader.putSnapshot("older", testSnapshot("older"), utils.ClusterInfo{}, false, false))
+	beforeBytes := loader.totalBytes()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	loader.encode = func(ctx context.Context, snap *eventserver.SessionSnapshot) ([]byte, error) {
+		close(started)
+		select {
+		case <-release:
+			return eventserver.EncodeSnapshotContext(ctx, snap)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	t.Cleanup(func() { cancel(); loader.Wait() })
+	_, err = loader.LoadSession(t.Context(), testClusterInfo())
+	require.NoError(t, err)
+	<-started
+	assert.Equal(t, beforeBytes, loader.totalBytes())
+	_, ok := loader.GetSnapshot("older")
+	require.True(t, ok)
+	close(release)
+	loader.Wait()
+	assert.Equal(t, len(encoded), loader.totalBytes())
+	_, ok = loader.GetSnapshot("older")
+	assert.False(t, ok)
+	_, ok = loader.GetSnapshot(key)
+	assert.True(t, ok)
 }

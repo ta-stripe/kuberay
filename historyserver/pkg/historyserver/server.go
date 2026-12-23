@@ -126,7 +126,7 @@ func (s *ServerHandler) Run(stop <-chan struct{}) error {
 func (s *ServerHandler) observabilityHandler() http.Handler {
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "historyserver_cache_entries", Help: "Cached sessions."}, func() float64 { return float64(s.sessionLoader.cache.Len()) }))
-	registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "historyserver_cache_bytes", Help: "Compressed snapshot bytes and pending encoding reservations in memory."}, func() float64 { return float64(s.sessionLoader.totalBytes()) }))
+	registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "historyserver_cache_bytes", Help: "Compressed snapshot bytes retained in memory."}, func() float64 { return float64(s.sessionLoader.totalBytes()) }))
 	mux := http.NewServeMux()
 	mux.Handle("/", http.DefaultServeMux)
 	mux.Handle("/metrics", promhttp.HandlerFor(prometheus.Gatherers{prometheus.DefaultGatherer, registry}, promhttp.HandlerOpts{}))

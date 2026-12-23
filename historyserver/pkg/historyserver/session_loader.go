@@ -29,9 +29,8 @@ const (
 	// DefaultSessionCacheMaxMemory bounds the memory held by cached dead-session
 	// snapshots, as a Kubernetes quantity. "0" disables the bound.
 	//
-	// The budget counts compressed bytes. An entry awaiting encoding reserves the
-	// entire budget; decoded snapshots and the single background encoder's buffers
-	// remain outside it. Oversized entries retain only decoded state with a full-budget reservation.
+	// The budget counts compressed bytes. Pending and oversized decoded-only
+	// snapshots, and the background encoder's buffers, remain outside it.
 	DefaultSessionCacheMaxMemory = "2Gi"
 
 	// livenessCheckInterval throttles how often Revalidate asks Kubernetes
@@ -65,7 +64,7 @@ type processor interface {
 }
 
 // cacheEntry normally retains compressed JSON and a weak decoded reference.
-// Decoded-only entries hold a strong reference and reserve the full byte budget.
+// Decoded-only entries hold a strong reference outside the compressed-byte budget.
 type cacheEntry struct {
 	encodedSize int // guarded by mu; known even when oversized bytes are discarded
 	encoded     []byte
@@ -73,6 +72,8 @@ type cacheEntry struct {
 	bytes       int                          // guarded by SessionLoader.mu
 	mu          sync.Mutex                   // one decode at a time per entry
 	decoded     weak.Pointer[eventserver.SessionSnapshot]
+	previous    <-chan struct{} // preceding background job for this session
+	done        chan struct{}
 
 	// info is kept so Revalidate can reload the session in the background.
 	info utils.ClusterInfo
@@ -103,8 +104,9 @@ type SessionLoader struct {
 	sf             singleflight.Group
 	serverCtx      context.Context
 	processTimeout time.Duration
-	// encoding bounds the processing/encoding pipeline to one session at a time.
+	// encoding bounds background encoding and persistence without blocking loads.
 	encoding chan struct{}
+	pending  map[string]chan struct{} // latest background completion per session, guarded by mu
 	encode   func(context.Context, *eventserver.SessionSnapshot) ([]byte, error)
 	// wg tracks background encoding, persistence, and revalidation.
 	wg sync.WaitGroup
@@ -115,6 +117,7 @@ func NewSessionLoader(serverCtx context.Context, p processor, processTimeout tim
 	return &SessionLoader{
 		processor:      p,
 		encoding:       make(chan struct{}, 1),
+		pending:        make(map[string]chan struct{}),
 		encode:         eventserver.EncodeSnapshotContext,
 		cache:          expirable.NewLRU[string, *cacheEntry](cacheSize, func(_ string, _ *cacheEntry) { telemetry.Evictions.Inc() }, cacheTTL),
 		maxBytes:       cacheMaxBytes,
@@ -372,20 +375,6 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 		return false, nil
 	}
 
-	// Acquire before processing so a completed snapshot never waits for a worker.
-	// Cache hits (including requests sharing the pending snapshot) bypass this slot.
-	select {
-	case s.encoding <- struct{}{}:
-	case <-ctx.Done():
-		return false, ctx.Err()
-	}
-	background := false
-	defer func() {
-		if !background {
-			<-s.encoding
-		}
-	}()
-
 	status, snap, err := s.processor.ProcessSession(ctx, info)
 	if err != nil {
 		return false, err
@@ -415,10 +404,8 @@ func (s *SessionLoader) doLoadSession(ctx context.Context, info utils.ClusterInf
 			seenDead = needsRevalidation && status == SessionStatusProcessed
 		}
 		entry := s.storeEncodedSnapshot(clusterSessionKey, snap, nil, info, needsRevalidation, seenDead, measurement)
-		background = true
 		asyncSummary = true
 		s.wg.Go(func() {
-			defer func() { <-s.encoding }()
 			s.encodeSnapshot(clusterSessionKey, fingerprint, entry, snap, measurement, loadDone)
 		})
 		return false, nil
@@ -453,32 +440,44 @@ func (s *SessionLoader) storeEncodedSnapshot(clusterSessionKey string, snap *eve
 	if encoded == nil || (s.maxBytes > 0 && len(encoded) > s.maxBytes) {
 		entry.encoded = nil
 		entry.resident = snap
-		entry.bytes = s.maxBytes
+		entry.bytes = 0
 	}
-	s.cache.Remove(clusterSessionKey)
-	if s.makeRoom(entry.bytes) {
+	if encoded == nil {
+		entry.previous = s.pending[clusterSessionKey]
+		entry.done = make(chan struct{})
+		s.pending[clusterSessionKey] = entry.done
+	}
+	if s.makeRoom(entry.bytes, clusterSessionKey) {
 		s.cache.Add(clusterSessionKey, entry)
 	}
 	return entry
 }
 
 // makeRoom runs under mu before publishing bytes, so the cache never exceeds its budget.
-func (s *SessionLoader) makeRoom(bytes int) bool {
+func (s *SessionLoader) makeRoom(bytes int, keepKey string) bool {
 	if s.maxBytes <= 0 {
 		return true
 	}
 	if bytes > s.maxBytes {
 		return false
 	}
-	for s.totalBytesLocked() > s.maxBytes-bytes {
-		if _, _, ok := s.cache.RemoveOldest(); !ok {
-			return false
+	used := s.totalBytesLocked()
+	if current, ok := s.cache.Peek(keepKey); ok {
+		used -= current.bytes
+	}
+	for _, key := range s.cache.Keys() {
+		if used <= s.maxBytes-bytes {
+			return true
+		}
+		if entry, ok := s.cache.Peek(key); ok && key != keepKey && entry.bytes > 0 {
+			s.cache.Remove(key)
+			used -= entry.bytes
 		}
 	}
-	return true
+	return used <= s.maxBytes-bytes
 }
 
-// totalBytes includes reservations for entries awaiting encoding.
+// totalBytes counts only compressed bytes retained in the cache.
 func (s *SessionLoader) totalBytes() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

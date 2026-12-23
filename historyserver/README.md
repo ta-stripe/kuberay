@@ -297,15 +297,16 @@ other backends use their existing reader methods until they implement
 
 Finished snapshots transfer their owned state into the cache. The cache stores
 streamed, gzip-compressed JSON and interns repeated task strings when decoding a
-cache entry. `--session-cache-max-memory` counts compressed bytes and reserves the
-full budget for a snapshot awaiting encoding. Encoding completion replaces the
-reservation with the actual compressed size. An oversized snapshot retains only
-decoded state with a full-budget reservation, keeping the initial response usable.
-Decoded snapshots and the encoder's buffers remain outside this budget. Encoding
-failures retain a decoded entry and its reservation until eviction. One pipeline
-slot is acquired before processing and held through background encoding and
-persistence, bounding retained work and serializing cold loads and reloads across
-sessions. Cache hits can serve the fully loaded decoded snapshot during encoding.
+cache entry. `--session-cache-max-memory` and `historyserver_cache_bytes` count only
+compressed bytes retained in the cache. Pending entries count as zero; encoding
+completion evicts older compressed entries as needed before storing the result.
+Oversized snapshots and encoding failures retain decoded-only state. Decoded
+graphs and encoder buffers remain outside the compressed-byte budget.
+
+Cold loads across sessions process independently and can serve their fully loaded
+decoded snapshots while background jobs wait. One worker slot bounds background
+encoding and persistence. Background jobs for the same session run in publication
+order, so an older write cannot replace a newer snapshot.
 
 `--http-write-timeout` sets the HTTP write deadline (default: `35s`). Set it above
 the intended load duration, or to `0` to disable it, when serving long loads.

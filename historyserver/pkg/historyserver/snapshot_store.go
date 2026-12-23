@@ -167,27 +167,52 @@ func (s *SessionLoader) restoreSnapshot(ctx context.Context, info utils.ClusterI
 	return fingerprint, true
 }
 
-// encodeSnapshot owns the sole pipeline slot until encoding and persistence finish.
+// encodeSnapshot serializes background jobs per session before acquiring the encoder slot.
 // Eviction can drop the cache entry, but cannot invalidate this immutable snapshot.
 func (s *SessionLoader) encodeSnapshot(key, fingerprint string, entry *cacheEntry, snap *eventserver.SessionSnapshot, measurement *telemetry.Load, loadDone <-chan struct{}) {
 	defer func() {
 		<-loadDone
 		measurement.Finish(key, "success", false)
+		s.mu.Lock()
+		close(entry.done)
+		if s.pending[key] == entry.done {
+			delete(s.pending, key)
+		}
+		s.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(s.serverCtx, s.processTimeout)
+	// A queue timeout must not release successors ahead of an older write.
+	ctx := s.serverCtx
+	if entry.previous != nil {
+		select {
+		case <-entry.previous:
+		case <-ctx.Done():
+			recordEncodeFailure(key, ctx.Err())
+			return
+		}
+	}
+	select {
+	case s.encoding <- struct{}{}:
+		defer func() { <-s.encoding }()
+	case <-ctx.Done():
+		recordEncodeFailure(key, ctx.Err())
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.processTimeout)
 	defer cancel()
 	start := time.Now()
 	encoded, err := s.encode(ctx, snap)
 	measurement.Phase("snapshot_encode_background", start)
 	if err != nil {
-		telemetry.SnapshotEncodes.WithLabelValues("error").Inc()
-		logrus.WithError(err).WithField("session", key).Warn("Cannot encode snapshot; keeping decoded cache entry")
+		recordEncodeFailure(key, err)
 		return
 	}
 	telemetry.SnapshotEncodes.WithLabelValues("success").Inc()
 	measurement.SnapshotSize(len(encoded))
 
 	s.mu.Lock()
+	if current, ok := s.cache.Peek(key); ok && current == entry && (s.maxBytes <= 0 || len(encoded) <= s.maxBytes) {
+		s.makeRoom(len(encoded), key)
+	}
 	entry.mu.Lock()
 	entry.encodedSize = len(encoded)
 	if s.maxBytes <= 0 || len(encoded) <= s.maxBytes {
@@ -224,4 +249,9 @@ func (s *SessionLoader) encodeSnapshot(key, fingerprint string, entry *cacheEntr
 		logrus.WithError(err).WithField("session", key).Warn("Cannot persist snapshot")
 	}
 	measurement.SnapshotStore("write", result)
+}
+
+func recordEncodeFailure(key string, err error) {
+	telemetry.SnapshotEncodes.WithLabelValues("error").Inc()
+	logrus.WithError(err).WithField("session", key).Warn("Cannot encode snapshot; keeping decoded cache entry")
 }
